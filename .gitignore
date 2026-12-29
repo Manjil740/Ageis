@@ -1,0 +1,39 @@
+# Only publish Forge source, installation metadata, and its public README.
+*
+!/.gitignore
+!/README.md
+!/pyproject.toml
+!/requirements.txt
+!/main.py
+!/forge_launch.py
+!/install.py
+!/uninstall.py
+
+# Application and test source code.
+!/forge/
+!/forge/**/
+!/forge/**/*.py
+!/forge/**/*.js
+!/forge/**/*.css
+!/forge/**/*.html
+!/tests/
+!/tests/**/
+!/tests/**/*.py
+
+# Never include generated Python files, environments, caches, or local data.
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+node_modules/
+data/
+workspaces/
+

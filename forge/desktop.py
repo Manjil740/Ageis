@@ -1,0 +1,759 @@
+"""Installed application discovery and observable desktop launch actions."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import ast
+import configparser
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+from typing import Protocol
+
+from forge.config import Config
+from forge.errors import ForgeError, LockTimeoutError
+from forge.i18n import tr
+from forge.languages import canonical_app_name
+from forge.shield.process import ensure_standard_user
+from forge.storage import FileLock
+
+
+_BROWSER_NAMES = ("firefox", "brave", "microsoft edge", "edge", "chromium", "google chrome", "chrome", "opera", "vivaldi", "web browser", "browser")
+
+
+def normalize(text: str) -> str:
+    return " ".join("".join(character if unicodedata.category(character)[0] in {"L", "M", "N"} else " "
+                            for character in unicodedata.normalize("NFC", text).casefold()).split())
+
+
+@dataclass(frozen=True, slots=True)
+class Application:
+    name: str
+    identifier: str
+    browser: bool = False
+    aliases: tuple[str, ...] = ()
+    window_classes: tuple[str, ...] = ()
+
+    def matches(self, query: str) -> bool:
+        needle = normalize(query)
+        label = normalize(self.name)
+        identity = normalize(self.identifier.removesuffix(".desktop"))
+        aliases = {label, identity, label.removesuffix(" web browser"), label.removesuffix(" browser"),
+                   *(normalize(alias) for alias in self.aliases)}
+        return (needle in aliases or needle.replace(" ", "") in {alias.replace(" ", "") for alias in aliases}
+                or needle in {"chrome", "edge", "brave", "firefox", "chromium"} and needle in label.split())
+
+
+def installed_apps() -> list[Application]:
+    applications: dict[str, Application] = {}
+    if os.name == "nt":
+        roots = [
+            Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs",
+            Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft/Windows/Start Menu/Programs",
+        ]
+        for root in roots:
+            for path in root.rglob("*.lnk") if root.exists() else ():
+                name = path.stem
+                applications.setdefault(normalize(name), Application(
+                    name, path.name, any(brand in normalize(name).split() for brand in ("firefox", "brave", "edge", "chrome", "chromium", "opera", "vivaldi")),
+                ))
+        # Start includes registered Store applications as well as shortcut files.
+        powershell = shutil.which("powershell.exe")
+        if powershell:
+            try:
+                result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command",
+                    "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"],
+                    capture_output=True, text=True, timeout=5, check=False)
+                if result.returncode == 0:
+                    entries = json.loads(result.stdout)
+                    for entry in entries if isinstance(entries, list) else [entries]:
+                        if not isinstance(entry, dict) or not isinstance(entry.get("Name"), str) or not isinstance(entry.get("AppID"), str):
+                            continue
+                        name = entry["Name"]
+                        applications.setdefault(normalize(name), Application(name, entry["AppID"], browser_request(name)))
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+    else:
+        directory_default = ""
+        if shutil.which("xdg-mime"):
+            try:
+                result = subprocess.run(["xdg-mime", "query", "default", "inode/directory"],
+                                        capture_output=True, text=True, timeout=2, check=False)
+                directory_default = result.stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        data_home = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
+        roots = [data_home / "applications", Path.home() / ".local/share/flatpak/exports/share/applications",
+                 Path("/var/lib/flatpak/exports/share/applications")]
+        roots.extend(Path(entry) / "applications" for entry in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":"))
+        seen: set[str] = set()
+        for root in roots:
+            for path in sorted(root.rglob("*.desktop")) if root.is_dir() else ():
+                identifier = path.relative_to(root).as_posix().replace("/", "-")
+                if identifier in seen:
+                    continue
+                seen.add(identifier)
+                parser = configparser.ConfigParser(interpolation=None, strict=False)
+                try:
+                    parser.read_string(path.read_text(encoding="utf-8"))
+                    entry = parser["Desktop Entry"]
+                    name = entry.get("Name", "")
+                    if not name or entry.get("Type") != "Application" or entry.getboolean("Hidden", fallback=False) or entry.getboolean("NoDisplay", fallback=False):
+                        continue
+                    executable = entry.get("TryExec")
+                    if executable and not (Path(executable).is_file() or shutil.which(executable)):
+                        continue
+                    browser = "WebBrowser" in entry.get("Categories", "").split(";") or "x-scheme-handler/http" in entry.get("MimeType", "").split(";")
+                    generic = entry.get("GenericName", "").strip()
+                    categories = set(entry.get("Categories", "").split(";"))
+                    capability_aliases = {"FileManager": "File Manager", "TerminalEmulator": "Terminal",
+                                          "TextEditor": "Text Editor", "Calculator": "Calculator"}
+                    aliases = [label for category, label in capability_aliases.items() if category in categories]
+                    if directory_default == identifier:
+                        aliases.append("File Manager")
+                    if generic and not browser:
+                        aliases.append(generic)
+                    window_class = entry.get("StartupWMClass", "").strip()
+                    applications.setdefault(normalize(name), Application(
+                        name, identifier, browser, tuple(dict.fromkeys(aliases)),
+                        (window_class,) if window_class else (),
+                    ))
+                except (OSError, UnicodeError, ValueError, configparser.Error, KeyError):
+                    continue
+    return sorted(applications.values(), key=lambda app: app.name.casefold())
+
+
+def browser_request(name: str) -> bool:
+    label = normalize(name)
+    return label in _BROWSER_NAMES or label.removesuffix(" web browser").removesuffix(" browser") in _BROWSER_NAMES
+
+
+def default_browser(apps: list[Application]) -> Application | None:
+    browsers = [app for app in apps if app.browser]
+    if sys.platform.startswith("linux") and shutil.which("xdg-mime"):
+        try:
+            result = subprocess.run(["xdg-mime", "query", "default", "x-scheme-handler/http"],
+                                    capture_output=True, text=True, timeout=2, check=False)
+            found = next((app for app in browsers if app.identifier == result.stdout.strip()), None)
+            if found is not None:
+                return found
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice") as key:
+                prog_id = str(winreg.QueryValueEx(key, "ProgId")[0]).casefold()
+                for brand, token in (("firefox", "firefox"), ("chrome", "chrome"), ("edge", "msedge"),
+                                     ("brave", "brave"), ("opera", "opera")):
+                    if token in prog_id:
+                        return next((app for app in browsers if app.matches(brand)), None)
+        except OSError:
+            pass
+    return browsers[0] if len(browsers) == 1 else None
+
+
+@dataclass(frozen=True, slots=True)
+class TextBox:
+    text: str
+    score: float
+    center: tuple[int, int]
+    bounds: tuple[int, int, int, int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WindowIdentity:
+    handle: int
+    process: int
+    classes: tuple[str, ...]
+
+
+class DesktopBackend(Protocol):
+    def search(self, query: str) -> list[TextBox]: ...
+    def choose(self, candidate: TextBox, application: Application) -> bool: ...
+    def dismiss(self) -> None: ...
+
+
+class X11Input:
+    """Small XTEST input adapter without the optional Tk desktop utilities."""
+
+    def __init__(self) -> None:
+        from Xlib import X, XK, display
+        from Xlib.ext import xtest
+        self.x, self.keys, self.test = X, XK, xtest
+        self.display = display.Display()
+        if not self.display.has_extension("XTEST"):
+            raise ForgeError("The X11 session does not offer XTEST input")
+
+    def position(self) -> tuple[int, int]:
+        pointer = self.display.screen().root.query_pointer()
+        return pointer.root_x, pointer.root_y
+
+    def _check(self) -> None:
+        if self.position() == (0, 0):
+            raise ForgeError("Desktop interaction cancelled at the top-left stop corner")
+
+    def press(self, key: str) -> None:
+        self._check()
+        symbol = self.keys.string_to_keysym({"winleft": "Super_L", "esc": "Escape", " ": "space", ".": "period", "_": "underscore", "+": "plus", "-": "minus"}.get(key, key))
+        code = self.display.keysym_to_keycode(symbol)
+        if not code:
+            raise ForgeError("The current keyboard layout does not support the requested key")
+        shift = self.display.keycode_to_keysym(code, 0) != symbol
+        shift_code = self.display.keysym_to_keycode(self.keys.string_to_keysym("Shift_L"))
+        if shift:
+            self.test.fake_input(self.display, self.x.KeyPress, shift_code)
+        self.test.fake_input(self.display, self.x.KeyPress, code)
+        self.test.fake_input(self.display, self.x.KeyRelease, code)
+        if shift:
+            self.test.fake_input(self.display, self.x.KeyRelease, shift_code)
+        self.display.sync()
+
+    def write(self, text: str, interval: float) -> None:
+        for key in text:
+            self.press(key)
+            time.sleep(interval)
+
+    @staticmethod
+    def easeInOutQuad(value: float) -> float:
+        return 2 * value * value if value < .5 else 1 - ((-2 * value + 2) ** 2) / 2
+
+    def moveTo(self, x: int, y: int, *, duration: float, tween) -> None:
+        start = self.position()
+        steps = max(1, round(duration * 60))
+        previous = start
+        for index in range(1, steps + 1):
+            self._check()
+            current = self.position()
+            if abs(current[0] - previous[0]) + abs(current[1] - previous[1]) > 12:
+                raise ForgeError("Desktop input stopped because the user moved the pointer")
+            ratio = tween(index / steps)
+            previous = (round(start[0] + (x - start[0]) * ratio), round(start[1] + (y - start[1]) * ratio))
+            self.test.fake_input(self.display, self.x.MotionNotify, x=previous[0], y=previous[1])
+            self.display.sync()
+            time.sleep(duration / steps)
+
+    def click(self) -> None:
+        self._check()
+        self.test.fake_input(self.display, self.x.ButtonPress, 1)
+        self.test.fake_input(self.display, self.x.ButtonRelease, 1)
+        self.display.sync()
+
+
+class NativeDesktop:
+    """A local X11/Windows input backend, with in-memory screenshot OCR."""
+
+    def __init__(self, config: Config) -> None:
+        ensure_standard_user()
+        if sys.platform.startswith("linux") and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
+            raise ForgeError("Desktop control needs the compositor's RemoteDesktop permission on Wayland. Use X11 or open the app yourself.")
+        if not (sys.platform.startswith("linux") or os.name == "nt"):
+            raise ForgeError("Visible desktop control currently supports Windows and X11")
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            from PIL import ImageGrab
+            if sys.platform.startswith("linux"):
+                self.input = X11Input()
+            else:
+                import pyautogui
+                self.input = pyautogui
+                self.input.FAILSAFE = True
+                self.input.PAUSE = 0.05
+        except (ImportError, OSError, KeyError) as exc:
+            raise ForgeError(f'Install the desktop automation extra and run from a graphical session: {exc}') from exc
+        self.grab = ImageGrab
+        self.ocr = RapidOCR(intra_op_num_threads=min(2, os.cpu_count() or 1), inter_op_num_threads=1)
+        self.motion = config.desktop_motion_ms / 1000
+        self._config = config
+        self._owned_windows: dict[WindowIdentity, Application] = {}
+        self._bounds: tuple[int, int, int, int] | None = None
+        self._pointer: tuple[int, int] | None = None
+        self._search_label: tuple[int, int] | None = None
+        self._launcher_focus: str | None = None
+        self._cinnamon_result_left: int | None = None
+        self._result_bounds: tuple[int, int, int, int] | None = None
+        self._cinnamon = sys.platform.startswith("linux") and "cinnamon" in os.environ.get("XDG_CURRENT_DESKTOP", "").casefold()
+        self._panel = self._cinnamon_panel() if self._cinnamon else None
+
+    def _capture(self):
+        import numpy as np
+        kwargs = {"xdisplay": os.environ.get("DISPLAY")} if sys.platform.startswith("linux") else {}
+        return np.asarray(self.grab.grab(**kwargs).convert("RGB"))
+
+    def _text(self, screen, bounds: tuple[int, int, int, int]) -> list[TextBox]:
+        import numpy as np
+        left, top, right, bottom = bounds
+        image = np.ascontiguousarray(screen[top:bottom, left:right, ::-1])
+        rows, _ = self.ocr(image, use_cls=False)
+        boxes = []
+        for polygon, text, score in rows or []:
+            points = np.asarray(polygon)
+            center = points.mean(axis=0)
+            minimum, maximum = points.min(axis=0), points.max(axis=0)
+            rectangle = (round(minimum[0]) + left, round(minimum[1]) + top,
+                         round(maximum[0]) + left, round(maximum[1]) + top)
+            boxes.append(TextBox(str(text), float(score), (round(center[0]) + left, round(center[1]) + top), rectangle))
+        return boxes
+
+    @staticmethod
+    def _regions(before, after) -> list[tuple[int, int, int, int]]:
+        import cv2
+        import numpy as np
+        if before.shape != after.shape:
+            raise ForgeError("Display layout changed. Retry the application search.")
+        # A moving clock, notification or taskbar can change elsewhere on screen.
+        # Keep contiguous popup candidates instead of merging distant changes.
+        delta = np.max(np.abs(before[::4, ::4].astype(np.int16) - after[::4, ::4]), axis=2)
+        if np.count_nonzero(delta > 18) < 400:
+            raise ForgeError("The application launcher did not visibly open.")
+        regions: list[tuple[int, int, int, int]] = []
+        for threshold in (18, 35):
+            mask = np.uint8(delta > threshold) * 255
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+            mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
+            _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+            for x, y, width, height, area in sorted(stats[1:], key=lambda item: item[4], reverse=True)[:6]:
+                if width < 28 or height < 25 or area < 300:
+                    continue
+                candidate = (max(0, int(x) * 4 - 10), max(0, int(y) * 4 - 10),
+                             min(after.shape[1], int(x + width) * 4 + 10),
+                             min(after.shape[0], int(y + height) * 4 + 10))
+                if not any(sum(abs(a - b) for a, b in zip(candidate, known, strict=True)) < 90 for known in regions):
+                    regions.append(candidate)
+        if not regions:
+            raise ForgeError("Could not isolate a visible application launcher.")
+        return regions[:6]
+
+    @staticmethod
+    def _launcher_markers(boxes: list[TextBox]) -> list[TextBox]:
+        words = ("search", "applications", "recent", "pinned", "favorites", "all apps", "recommended", "places")
+        return [box for box in boxes if box.score >= .65 and any(word in normalize(box.text) for word in words)]
+
+    @staticmethod
+    def _cinnamon_panel() -> tuple[int, str, str] | None:
+        if not shutil.which("gsettings"):
+            return None
+        try:
+            def setting(name):
+                reply = subprocess.run(["gsettings", "get", "org.cinnamon", name], capture_output=True, text=True, timeout=1, check=True)
+                return ast.literal_eval(reply.stdout.strip())
+            for applet in setting("enabled-applets"):
+                match = re.fullmatch(r"panel(\d+):(left|center|right):\d+:menu@cinnamon\.org:\d+", applet)
+                if match:
+                    for panel in setting("panels-enabled"):
+                        panel_id, monitor, edge = panel.split(":", 2)
+                        if panel_id == match.group(1) and edge in {"top", "bottom", "left", "right"}:
+                            return int(monitor), edge, match.group(2)
+        except (OSError, ValueError, TypeError, SyntaxError, subprocess.SubprocessError):
+            pass
+        return None
+
+    def _cinnamon_hint(self, screen) -> tuple[int, int, int, int]:
+        height, width = screen.shape[:2]
+        left, top, right, bottom = 0, 0, width, height
+        monitor, edge, align = self._panel or (0, "bottom", "left")
+        if shutil.which("xrandr"):
+            try:
+                result = subprocess.run(["xrandr", "--listmonitors"], capture_output=True, text=True, timeout=1, check=True)
+                for line in result.stdout.splitlines():
+                    match = re.search(r"^\s*(\d+):.*?\s(\d+)/\d+x(\d+)/\d+([+-]\d+)([+-]\d+)\s", line)
+                    if match and int(match.group(1)) == monitor:
+                        x, y = int(match.group(4)), int(match.group(5))
+                        left, top = max(0, x), max(0, y)
+                        right, bottom = min(width, x + int(match.group(2))), min(height, y + int(match.group(3)))
+                        break
+            except (OSError, subprocess.SubprocessError):
+                pass
+        popup_width = min(right - left, max(740, round((right - left) * .50)))
+        popup_height = min(bottom - top, max(570, round((bottom - top) * .66)))
+        x = right - popup_width if align == "right" or edge == "right" else left if align == "left" or edge == "left" else (left + right - popup_width) // 2
+        y = bottom - popup_height if edge == "bottom" or align == "right" and edge in {"left", "right"} else top
+        return x, y, x + popup_width, y + popup_height
+
+    @staticmethod
+    def _cinnamon_pane(boxes: list[TextBox]) -> int | None:
+        anchor = next((box for box in boxes if box.bounds is not None and box.score >= .65
+                       and "all applications" in normalize(box.text)), None)
+        if anchor is None:
+            return None
+        categories = ("all applications", "accessories", "graphics", "internet", "office", "sound video", "system tools", "programming", "preferences", "administration")
+        side = [box for box in boxes if box.bounds is not None and box.score >= .65 and
+                abs(box.center[0] - anchor.center[0]) < 120 and box.center[1] >= anchor.center[1] - 8 and
+                any(normalize(box.text).endswith(category) for category in categories)]
+        return max(box.bounds[2] for box in side if box.bounds is not None) if len(side) >= 3 else None
+
+    def _cinnamon_probe(self, screen, hint: tuple[int, int, int, int]) -> list[TextBox]:
+        left, top, right, bottom = hint
+        # The favorites rail and categories occupy the leading part of the popup.
+        # Avoid OCR of unrelated text and the entire result pane on every preflight.
+        category_right = left + round((right - left) * .56)
+        return self._text(screen, (left, top, category_right, bottom))
+
+    def _locate_launcher(self, before, opened) -> list[TextBox]:
+        regions = self._regions(before, opened)
+        if self._cinnamon:
+            hint = self._cinnamon_hint(opened)
+            visible = self._cinnamon_probe(opened, hint)
+            result_left = self._cinnamon_pane(visible)
+            if result_left is not None:
+                anchor = next(box for box in visible if "all applications" in normalize(box.text) and box.bounds is not None)
+                x, y = anchor.center
+                bounds = next((region for region in regions if region[0] <= x < region[2] and region[1] <= y < region[3]
+                               and region[2] > result_left + 120 and region[3] > y + 80), hint)
+                self._bounds, self._cinnamon_result_left = bounds, result_left
+                self._result_bounds = (max(bounds[0], result_left - 8), max(bounds[1], anchor.bounds[1] - 20),
+                                       bounds[2], max(y + 70, bounds[3] - 55))
+                return self._launcher_markers(visible)
+            # Unusual themes may place the categories farther over than expected.
+            regions = [bounds for bounds in regions if not (bounds[2] <= hint[0] or bounds[0] >= hint[2]
+                       or bounds[3] <= hint[1] or bounds[1] >= hint[3])] + [hint]
+        for bounds in regions:
+            visible = self._text(opened, bounds)
+            markers = self._launcher_markers(visible)
+            if self._cinnamon:
+                result_left = self._cinnamon_pane(visible)
+                if result_left is None:
+                    continue
+                self._bounds, self._cinnamon_result_left = bounds, result_left
+                anchor = next(box for box in visible if "all applications" in normalize(box.text) and box.bounds is not None)
+                self._result_bounds = (max(bounds[0], result_left - 8), max(bounds[1], anchor.bounds[1] - 20),
+                                       bounds[2], max(anchor.center[1] + 70, bounds[3] - 55))
+                return markers
+            if markers and (len(markers) >= 2 or any("all applications" in normalize(box.text)
+                                                    or "all apps" in normalize(box.text) for box in markers)):
+                self._bounds = bounds
+                self._cinnamon_result_left = None
+                self._result_bounds = bounds
+                return markers
+        raise ForgeError("Could not verify the visible application launcher. Open the app manually.")
+
+    def _untouched(self) -> None:
+        if self._pointer is not None:
+            current = tuple(self.input.position())
+            if abs(current[0] - self._pointer[0]) + abs(current[1] - self._pointer[1]) > 12:
+                raise ForgeError("Desktop input stopped because the user moved the pointer")
+
+    @staticmethod
+    def _focus() -> str | None:
+        if os.name == "nt":
+            import ctypes
+            return str(ctypes.windll.user32.GetForegroundWindow())
+        if shutil.which("xprop"):
+            try:
+                result = subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True, timeout=1)
+                if result.returncode == 0:
+                    match = re.search(r"0x[0-9a-fA-F]+", result.stdout)
+                    return match.group() if match else None
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return None
+
+    def _verify_focus(self) -> None:
+        if self._launcher_focus is not None and self._focus() != self._launcher_focus:
+            raise ForgeError("Desktop interaction stopped because the foreground window changed")
+
+    def search(self, query: str) -> list[TextBox]:
+        if not query.isascii() or not re.fullmatch(r"[A-Za-z0-9 ._+-]{1,64}", query):
+            raise ForgeError("The app search requires a short plain application name")
+        self._pointer = tuple(self.input.position())
+        before = self._capture()
+        self._untouched()
+        self.input.press("win" if os.name == "nt" else "winleft")
+        time.sleep(0.5)
+        opened = self._capture()
+        self._launcher_focus = self._focus()
+        try:
+            markers = self._locate_launcher(before, opened)
+        except ForgeError:
+            # On Cinnamon, Super may close a menu that was already visible. Only
+            # verify the original screenshot if the normal opening check failed.
+            if not self._cinnamon or self._cinnamon_pane(self._cinnamon_probe(before, self._cinnamon_hint(before))) is None:
+                raise
+            self._untouched()
+            self._verify_focus()
+            self.input.press("winleft")
+            time.sleep(.5)
+            before, opened = opened, self._capture()
+            self._launcher_focus = self._focus()
+            markers = self._locate_launcher(before, opened)
+        search = [box for box in markers if "search" in normalize(box.text)]
+        self._search_label = search[0].center if search else None
+        self._untouched()
+        self._verify_focus()
+        self.input.write(query, interval=.035)
+        time.sleep(.4)
+        self._untouched()
+        self._verify_focus()
+        result = self._text(self._capture(), self._result_bounds or self._bounds)
+        if self._cinnamon_result_left is not None:
+            result = [box for box in result if box.bounds is not None and box.bounds[0] >= self._cinnamon_result_left - 8]
+        if self._search_label is not None:
+            x, y = self._search_label
+            result = [box for box in result if not (normalize(box.text) == normalize(query)
+                       and abs(box.center[1] - y) <= 22 and abs(box.center[0] - x) < 180)]
+        return result
+
+    def dismiss(self) -> None:
+        self._untouched()
+        self._verify_focus()
+        self.input.press("winleft" if self._cinnamon else "esc")
+
+    def choose(self, candidate: TextBox, application: Application) -> bool:
+        if self._bounds is None:
+            raise ForgeError("The launcher has not been observed")
+        self._untouched()
+        self._verify_focus()
+        # Confirm the same label at the same position immediately before clicking.
+        screen = self._capture()
+        region = self._result_bounds or self._bounds
+        if candidate.bounds is not None:
+            l, t, r, b = candidate.bounds
+            region = (max(region[0], l - 18), max(region[1], t - 12), min(region[2], r + 18), min(region[3], b + 12))
+        current = self._text(screen, region)
+        if not current and region != (self._result_bounds or self._bounds):
+            current = self._text(screen, self._result_bounds or self._bounds)
+        if not any(normalize(box.text) == normalize(candidate.text) and
+                   abs(box.center[0] - candidate.center[0]) + abs(box.center[1] - candidate.center[1]) < 30
+                   for box in current):
+            raise ForgeError("The application result changed before selection")
+        self._untouched()
+        self.input.moveTo(*candidate.center, duration=self.motion, tween=self.input.easeInOutQuad)
+        self._verify_focus()
+        previous = self._window_snapshot()
+        self.input.click()
+        self._pointer = tuple(self.input.position())
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            self._untouched()
+            if self._active_matches(application):
+                current = self._window_snapshot()
+                handle = self._active_handle()
+                if previous is not None and current is not None and handle in current and handle not in previous:
+                    window = current[handle]
+                    if window.process and window.classes:
+                        self._owned_windows[window] = application
+                return True
+            time.sleep(.25)
+        return False
+
+    def _active_handle(self) -> int | None:
+        focus = self._focus()
+        try:
+            return int(focus, 0) if focus else None
+        except ValueError:
+            return None
+
+    def _window_snapshot(self) -> dict[int, WindowIdentity] | None:
+        """Identify managed windows without touching their content or their focus."""
+        windows: dict[int, WindowIdentity] = {}
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            user = ctypes.windll.user32
+            callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            @callback_type
+            def collect(hwnd, _):
+                # Include hidden top-level windows so activating one is not new ownership.
+                pid = wintypes.DWORD()
+                user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                name = ctypes.create_unicode_buffer(256)
+                user.GetClassNameW(hwnd, name, len(name))
+                if pid.value and name.value:
+                    windows[int(hwnd)] = WindowIdentity(int(hwnd), pid.value, (name.value,))
+                return True
+
+            return windows if user.EnumWindows(collect, 0) else None
+        try:
+            from Xlib import X, error
+            display = self.input.display
+            root = display.screen().root
+            client_list = root.get_full_property(display.intern_atom("_NET_CLIENT_LIST"), X.AnyPropertyType)
+            if client_list is None:
+                return None
+            for handle in client_list.value:
+                try:
+                    window = display.create_resource_object("window", int(handle))
+                    pid = window.get_full_property(display.intern_atom("_NET_WM_PID"), X.AnyPropertyType)
+                    classes = window.get_wm_class() or ()
+                    windows[int(handle)] = WindowIdentity(int(handle), int(pid.value[0]) if pid is not None and len(pid.value) else 0, tuple(classes))
+                except error.XError:
+                    continue
+            return windows
+        except (AttributeError, OSError):
+            return None
+
+    def _request_window_close(self, window: WindowIdentity) -> bool:
+        current = self._window_snapshot()
+        if current is None or current.get(window.handle) != window:
+            return False
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            post = ctypes.windll.user32.PostMessageW
+            post.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            return bool(post(window.handle, 0x0010, 0, 0))  # WM_CLOSE
+        try:
+            from Xlib import X, error, protocol
+            display = self.input.display
+            event = protocol.event.ClientMessage(window=window.handle, client_type=display.intern_atom("_NET_CLOSE_WINDOW"),
+                data=(32, [X.CurrentTime, 2, 0, 0, 0]))
+            display.screen().root.send_event(event, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+            display.sync()
+            return True
+        except (OSError, error.XError):
+            return False
+
+    def close_owned(self, application: Application | None = None) -> tuple[int, int]:
+        """Request normal window closure once, preserving save prompts and existing windows."""
+        requested = 0
+        pending: list[WindowIdentity] = []
+        with FileLock(self._config.controls_dir / "desktop-input.lock", timeout=0):
+            for window, owner in list(self._owned_windows.items()):
+                if application is not None and owner.identifier != application.identifier:
+                    continue
+                self._owned_windows.pop(window)
+                if self._request_window_close(window):
+                    requested += 1
+                    pending.append(window)
+            deadline = time.monotonic() + 2
+            while pending and time.monotonic() < deadline:
+                current = self._window_snapshot()
+                if current is None:
+                    break
+                pending = [window for window in pending if current.get(window.handle) == window]
+                if pending:
+                    time.sleep(.1)
+        return requested - len(pending), len(pending)
+
+    def close_active(self, app: Application) -> bool:
+        """An explicitly requested close may target the verified foreground app."""
+        with FileLock(self._config.controls_dir / "desktop-input.lock", timeout=0):
+            handle = self._active_handle()
+            current = self._window_snapshot()
+            if handle is None or current is None or handle not in current or not self._active_matches(app):
+                return False
+            if self._active_handle() != handle:
+                return False
+            window = current[handle]
+            if not window.process or not window.classes:
+                return False
+            if self._request_window_close(window):
+                self._owned_windows.pop(window, None)
+                return True
+            return False
+
+    @staticmethod
+    def _active_matches(app: Application) -> bool:
+        labels = []
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            hwnd = user32.GetForegroundWindow()
+            title = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, title, len(title))
+            labels.append(title.value)
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(0x1000, False, pid.value)
+            if handle:
+                try:
+                    image = ctypes.create_unicode_buffer(1024)
+                    length = wintypes.DWORD(len(image))
+                    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length)):
+                        labels.append(Path(image.value).stem)
+                finally:
+                    kernel32.CloseHandle(handle)
+        elif shutil.which("xprop"):
+            try:
+                active = subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True, timeout=1).stdout
+                match = re.search(r"0x[0-9a-fA-F]+", active)
+                if match:
+                    ident = int(match.group(), 16)
+                    result = subprocess.run(["xprop", "-id", hex(ident), "WM_CLASS"], capture_output=True, text=True, timeout=1)
+                    if result.returncode == 0:
+                        labels.extend(re.findall(r'"([^"]+)"', result.stdout))
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                return False
+        if any(normalize(label) == normalize(cls) for label in labels for cls in app.window_classes):
+            return True
+        identity = app.identifier.removesuffix(".desktop").removesuffix(".lnk").split(".")[-1]
+        words = set(normalize(app.name).split()) - {"web", "browser", "application"}
+        if identity and any(normalize(identity) == normalize(label) for label in labels):
+            return True
+        if any(brand in words for brand in {"firefox", "brave", "chrome", "edge", "chromium", "opera", "vivaldi"}):
+            words -= {"google", "microsoft", "mozilla"}
+            if words == {"edge"} and any(normalize(label) == "msedge" for label in labels):
+                return True
+        return bool(words) and any(words <= set(normalize(label).split()) for label in labels)
+
+
+def open_visible(name: str, config: Config, *, backend: DesktopBackend | None = None,
+                 apps: list[Application] | None = None, choose_alternative=None, language: str = "en") -> str:
+    name = canonical_app_name(name)
+    if backend is not None and not isinstance(backend, NativeDesktop):
+        return _open_visible(name, config, backend=backend, apps=apps, choose_alternative=choose_alternative, language=language)
+    try:
+        with FileLock(config.controls_dir / "desktop-input.lock", timeout=0):
+            return _open_visible(name, config, backend=backend, apps=apps, choose_alternative=choose_alternative, language=language)
+    except LockTimeoutError as exc:
+        raise ForgeError("Another Forge session is already controlling the desktop. Try again when it finishes.") from exc
+
+
+def _open_visible(name: str, config: Config, *, backend: DesktopBackend | None,
+                  apps: list[Application] | None, choose_alternative, language: str = "en") -> str:
+    if not config.desktop_control:
+        raise ForgeError("Desktop interaction is disabled in settings.")
+    apps = installed_apps() if apps is None else apps
+    generic = normalize(name) in {"browser", "web browser"}
+    matches = [app for app in apps if app.matches(name)]
+    exact = [app for app in matches if normalize(app.name) == normalize(name)]
+    if not generic and len(exact or matches) > 1:
+        return "More than one installed application matches that name. Choose the full application name: " + ", ".join(app.name for app in exact or matches) + "."
+    target = default_browser(apps) if generic else next(iter(exact or matches), None)
+    if generic and target is None:
+        browsers = [app for app in apps if app.browser]
+        if browsers and choose_alternative is not None:
+            target = choose_alternative(browsers)
+        if target is None:
+            return "No unambiguous default browser was selected."
+    backend = backend if backend is not None else NativeDesktop(config)
+    query = target.name if target is not None and (generic or normalize(name) not in normalize(target.name)) else name
+    results = backend.search(query)
+    if target is None:
+        backend.dismiss()
+        choices = [app for app in apps if app.browser] if browser_request(name) else []
+        if choices:
+            if choose_alternative is None:
+                return tr(language, "{name} is unavailable. Installed alternatives: {choices}.", name=name, choices=", ".join(app.name for app in choices))
+            target = choose_alternative(choices)
+            if target is not None:
+                results = backend.search(target.name)
+            else:
+                return tr(language, "{name} is unavailable. Installed alternatives: {choices}.", name=name, choices=", ".join(app.name for app in choices))
+        else:
+            return tr(language, "I could not find an installed application matching {name}.", name=name)
+    assert target is not None
+    matches = [box for box in results if box.score >= .75 and target.matches(box.text)]
+    if len(matches) > 1 and normalize(target.name) != normalize(query):
+        registered_label = [box for box in matches if normalize(box.text) == normalize(target.name)]
+        if len(registered_label) == 1:
+            matches = registered_label
+    # Never click an ambiguous text match or a result inferred only from inventory.
+    if len(matches) != 1:
+        backend.dismiss()
+        raise ForgeError(f"I found {target.name} in the app inventory, but could not verify a unique visible launcher result.")
+    if not backend.choose(matches[0], target):
+        raise ForgeError(f"I selected {target.name}, but could not verify its window appeared.")
+    return tr(language, "Opened {app} through the desktop launcher.", app=target.name)

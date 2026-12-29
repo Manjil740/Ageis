@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Forge · Local setup</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="wizard.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="./" aria-label="Forge setup">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none"><path d="M24 5 41 15v18L24 43 7 33V15Z" stroke="currentColor" stroke-width="2.5"/><path d="M16 25h16M24 17v16" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg></span>
+        <span>Forge <small>Local assistant</small></span>
+      </a>
+      <nav id="navigation" aria-label="Setup sections"></nav>
+      <div class="sidebar-footer"><span class="connected-dot"></span> Local session</div>
+    </aside>
+    <main class="main">
+      <header class="heading">
+        <div>
+          <h1 id="title">Prepare Forge</h1>
+          <p id="intro" class="muted">Choose how your assistant runs on this device.</p>
+        </div>
+        <div class="header-actions"><select id="locale" aria-label="Interface language" hidden></select><button id="close" class="secondary">Close wizard</button></div>
+      </header>
+      <div id="error" class="message error" role="alert" hidden></div>
+      <form id="form">
+        <section id="overview" class="card">
+          <div class="section-heading"><h2>Device</h2><span id="device-label" class="pill"></span></div>
+          <div class="metrics" id="metrics"></div>
+          <p id="detected-models" class="muted" role="status">Detecting local models and audio devices…</p>
+          <div id="location" class="field"><label for="root">Installation location</label><input id="root" name="root" type="text" required></div>
+          <div id="inspection" class="field" hidden><button id="inspect" type="button" class="secondary">Inspect installation</button></div>
+          <div id="ollama" class="message" hidden>
+            Ollama is required for local model inference.
+            <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer">Official Ollama installer</a>
+            <button id="recheck" type="button" class="secondary small">Recheck device</button>
+          </div>
+        </section>
+        <section id="options" class="card" hidden>
+          <div class="section-heading"><h2>Features</h2><span class="muted">Choose what to install</span></div>
+          <div id="features" class="option-grid"></div>
+          <p class="muted estimate">The default AI model is approximately 398 MB. Speech, vision, Ollama libraries and other selected assets require additional storage.</p>
+        </section>
+        <section id="profiles" class="card" hidden>
+          <h2>Model profile</h2>
+          <div class="field"><label for="profile">AI model preset</label><select id="profile"></select><small id="profile-desc"></small></div>
+        </section>
+        <div id="settings"></div>
+        <section id="removal" class="card" hidden>
+          <h2>Recorded and learned data</h2>
+          <p class="muted">Choose whether to retain your audio assets, transcripts, facts, embeddings and plan history for a future installation.</p>
+          <div id="data-paths" class="message"></div>
+          <div class="option-grid">
+            <label class="option"><input type="radio" name="retention" value="keep" checked><span><strong>Keep my data</strong><small>Retain data and project workspaces.</small></span></label>
+            <label class="option"><input type="radio" name="retention" value="delete"><span><strong>Delete recorded and learned data</strong><small>Remove Forge's managed personal data. Preserve project workspaces.</small></span></label>
+          </div>
+          <div id="delete-confirm" class="field" hidden><label for="confirmation">Type DELETE to confirm</label><input id="confirmation" autocomplete="off"></div>
+          <div class="field"><label for="backup">Backup archive (optional)</label><input id="backup" placeholder="/path/to/forge-backup.zip"><small>Choose a new archive outside the data directory.</small></div>
+        </section>
+        <footer class="actions"><span id="action-hint" class="muted"></span><button type="submit" id="submit" class="primary" disabled>Install Forge</button></footer>
+      </form>
+      <section id="progress" class="card progress" hidden aria-live="polite">
+        <div class="section-heading"><h2 id="progress-title">Working</h2><span class="spinner" id="spinner" aria-hidden="true"></span></div>
+        <div class="status-bar"><div></div></div>
+        <pre id="messages" tabindex="0"></pre>
+        <p id="result" role="status"></p>
+        <div class="progress-actions"><button id="cancel" class="secondary">Cancel</button><button id="retry" class="primary" hidden>Review settings</button></div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

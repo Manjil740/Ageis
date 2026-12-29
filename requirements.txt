@@ -1,0 +1,5 @@
+# Install Forge and its core dependencies from pyproject.toml.
+-e .
+
+# For development and offline tests:
+# python -m pip install -e ".[dev]"
