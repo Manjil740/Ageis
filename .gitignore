@@ -8,7 +8,7 @@
 !/forge_launch.py
 !/install.py
 !/uninstall.py
-
+!/SETUP.md
 # Application and test source code.
 !/forge/
 !/forge/**/
