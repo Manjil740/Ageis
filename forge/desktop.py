@@ -50,33 +50,43 @@ class Application:
                 or needle in {"chrome", "edge", "brave", "firefox", "chromium"} and needle in label.split())
 
 
+def _windows_application(name: str, identifier: str) -> Application:
+    label = normalize(name)
+    aliases = {
+        "file explorer": ("File Manager", "Files"),
+        "windows explorer": ("File Manager", "Files"),
+        "windows terminal": ("Terminal",),
+        "notepad": ("Text Editor",),
+    }.get(label, ())
+    classes = ("CabinetWClass", "ExploreWClass") if label in {"file explorer", "windows explorer"} else ()
+    browser = browser_request(name) or any(brand in label.split() for brand in ("firefox", "brave", "edge", "chrome", "chromium", "opera", "vivaldi"))
+    return Application(name, identifier, browser, aliases, classes)
+
+
 def installed_apps() -> list[Application]:
     applications: dict[str, Application] = {}
     if os.name == "nt":
-        roots = [
-            Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs",
-            Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft/Windows/Start Menu/Programs",
-        ]
+        roots = [Path(value) / "Microsoft/Windows/Start Menu/Programs"
+                 for key in ("APPDATA", "PROGRAMDATA") if (value := os.environ.get(key))]
         for root in roots:
             for path in root.rglob("*.lnk") if root.exists() else ():
                 name = path.stem
-                applications.setdefault(normalize(name), Application(
-                    name, path.name, any(brand in normalize(name).split() for brand in ("firefox", "brave", "edge", "chrome", "chromium", "opera", "vivaldi")),
-                ))
+                applications.setdefault(normalize(name), _windows_application(name, path.name))
         # Start includes registered Store applications as well as shortcut files.
         powershell = shutil.which("powershell.exe")
         if powershell:
             try:
                 result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command",
-                    "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"],
-                    capture_output=True, text=True, timeout=5, check=False)
+                    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"],
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
                 if result.returncode == 0:
                     entries = json.loads(result.stdout)
                     for entry in entries if isinstance(entries, list) else [entries]:
                         if not isinstance(entry, dict) or not isinstance(entry.get("Name"), str) or not isinstance(entry.get("AppID"), str):
                             continue
                         name = entry["Name"]
-                        applications.setdefault(normalize(name), Application(name, entry["AppID"], browser_request(name)))
+                        applications.setdefault(normalize(name), _windows_application(name, entry["AppID"]))
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 pass
     else:
@@ -246,6 +256,23 @@ class X11Input:
         self.display.sync()
 
 
+def _windows_user32():
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.windll.user32
+    user.GetForegroundWindow.argtypes = []
+    user.GetForegroundWindow.restype = wintypes.HWND
+    user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user.GetWindowTextW.restype = ctypes.c_int
+    user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user.GetClassNameW.restype = ctypes.c_int
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user.PostMessageW.restype = wintypes.BOOL
+    return user
+
+
 class NativeDesktop:
     """A local X11/Windows input backend, with in-memory screenshot OCR."""
 
@@ -284,7 +311,10 @@ class NativeDesktop:
     def _capture(self):
         import numpy as np
         kwargs = {"xdisplay": os.environ.get("DISPLAY")} if sys.platform.startswith("linux") else {}
-        return np.asarray(self.grab.grab(**kwargs).convert("RGB"))
+        screen = np.asarray(self.grab.grab(**kwargs).convert("RGB"))
+        if os.name == "nt" and tuple(self.input.size()) != (screen.shape[1], screen.shape[0]):
+            raise ForgeError("Desktop input and screenshot coordinates disagree. Check Windows display scaling and retry.")
+        return screen
 
     def _text(self, screen, bounds: tuple[int, int, int, int]) -> list[TextBox]:
         import numpy as np
@@ -333,7 +363,8 @@ class NativeDesktop:
     @staticmethod
     def _launcher_markers(boxes: list[TextBox]) -> list[TextBox]:
         words = ("search", "applications", "recent", "pinned", "favorites", "all apps", "recommended", "places")
-        return [box for box in boxes if box.score >= .65 and any(word in normalize(box.text) for word in words)]
+        windows_labels = {"apps", "documents", "best match", "settings", "web"} if os.name == "nt" else set()
+        return [box for box in boxes if box.score >= .65 and (normalize(box.text) in windows_labels or any(word in normalize(box.text) for word in words))]
 
     @staticmethod
     def _cinnamon_panel() -> tuple[int, str, str] | None:
@@ -442,8 +473,8 @@ class NativeDesktop:
     @staticmethod
     def _focus() -> str | None:
         if os.name == "nt":
-            import ctypes
-            return str(ctypes.windll.user32.GetForegroundWindow())
+            handle = _windows_user32().GetForegroundWindow()
+            return str(handle) if handle else None
         if shutil.which("xprop"):
             try:
                 result = subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True, timeout=1)
@@ -458,16 +489,62 @@ class NativeDesktop:
         if self._launcher_focus is not None and self._focus() != self._launcher_focus:
             raise ForgeError("Desktop interaction stopped because the foreground window changed")
 
+    @staticmethod
+    def _windows_app_results(boxes: list[TextBox]) -> list[TextBox]:
+        """Retain visible local-app result labels and prefer the best-match row."""
+        type_labels = [box for box in boxes if normalize(box.text) in {"app", "desktop app", "application"} and box.score >= .70]
+        candidates = [box for box in boxes if normalize(box.text) not in {"app", "desktop app", "application", "best match"}
+                      and any(0 < label.center[1] - box.center[1] <= 54
+                              and abs(label.center[0] - box.center[0]) <= 180 for label in type_labels)]
+        best = [box for box in boxes if normalize(box.text) == "best match" and box.score >= .70]
+        if len(best) == 1:
+            anchor = best[0]
+            preferred = [box for box in candidates if 8 < box.center[1] - anchor.center[1] < 150
+                         and abs(box.center[0] - anchor.center[0]) < 180]
+            if preferred:
+                return preferred
+        return candidates
+
+
+    def _select_windows_apps_category(self, markers: list[TextBox]) -> None:
+        tabs = [box for box in markers if normalize(box.text) == "apps" and box.score >= .75]
+        if len(tabs) != 1:
+            raise ForgeError("Could not verify the local Apps category in Windows Search. Open the app manually.")
+        tab = tabs[0]
+        self._untouched()
+        self._verify_focus()
+        visible = self._text(self._capture(), self._bounds)
+        if not any(normalize(box.text) == "apps" and box.score >= .75 and
+                   abs(box.center[0] - tab.center[0]) + abs(box.center[1] - tab.center[1]) < 24
+                   for box in visible):
+            raise ForgeError("The local Apps category changed before selection.")
+        self.input.moveTo(*tab.center, duration=self.motion, tween=self.input.easeInOutQuad)
+        self._pointer = tab.center
+        self._untouched()
+        self._verify_focus()
+        self.input.click()
+        self._pointer = tuple(self.input.position())
+        time.sleep(.25)
+        self._verify_focus()
+
+
     def search(self, query: str) -> list[TextBox]:
         if not query.isascii() or not re.fullmatch(r"[A-Za-z0-9 ._+-]{1,64}", query):
             raise ForgeError("The app search requires a short plain application name")
         self._pointer = tuple(self.input.position())
         before = self._capture()
         self._untouched()
-        self.input.press("win" if os.name == "nt" else "winleft")
+        if os.name == "nt":
+            # Windows Search is a visible native launcher and avoids the focus
+            # handoff from the Start menu to SearchHost when typing.
+            self.input.hotkey("win", "s")
+        else:
+            self.input.press("winleft")
         time.sleep(0.5)
         opened = self._capture()
         self._launcher_focus = self._focus()
+        if os.name == "nt" and self._launcher_focus is None:
+            raise ForgeError("Could not verify the Windows Search foreground window.")
         try:
             markers = self._locate_launcher(before, opened)
         except ForgeError:
@@ -484,6 +561,9 @@ class NativeDesktop:
             markers = self._locate_launcher(before, opened)
         search = [box for box in markers if "search" in normalize(box.text)]
         self._search_label = search[0].center if search else None
+        if os.name == "nt":
+            # Select the local apps category before entering a user-specific name.
+            self._select_windows_apps_category(markers)
         self._untouched()
         self._verify_focus()
         self.input.write(query, interval=.035)
@@ -491,6 +571,10 @@ class NativeDesktop:
         self._untouched()
         self._verify_focus()
         result = self._text(self._capture(), self._result_bounds or self._bounds)
+        if os.name == "nt":
+            # Only let app-type search results through. Search can display a
+            # web result with the same text as an installed program.
+            result = self._windows_app_results(result)
         if self._cinnamon_result_left is not None:
             result = [box for box in result if box.bounds is not None and box.bounds[0] >= self._cinnamon_result_left - 8]
         if self._search_label is not None:
@@ -524,8 +608,11 @@ class NativeDesktop:
             raise ForgeError("The application result changed before selection")
         self._untouched()
         self.input.moveTo(*candidate.center, duration=self.motion, tween=self.input.easeInOutQuad)
+        self._pointer = candidate.center
+        self._untouched()
         self._verify_focus()
         previous = self._window_snapshot()
+        self._untouched()
         self.input.click()
         self._pointer = tuple(self.input.position())
         deadline = time.monotonic() + 12
@@ -555,7 +642,7 @@ class NativeDesktop:
         if os.name == "nt":
             import ctypes
             from ctypes import wintypes
-            user = ctypes.windll.user32
+            user = _windows_user32()
             callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
             @callback_type
@@ -569,6 +656,8 @@ class NativeDesktop:
                     windows[int(hwnd)] = WindowIdentity(int(hwnd), pid.value, (name.value,))
                 return True
 
+            user.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+            user.EnumWindows.restype = wintypes.BOOL
             return windows if user.EnumWindows(collect, 0) else None
         try:
             from Xlib import X, error
@@ -594,10 +683,7 @@ class NativeDesktop:
         if current is None or current.get(window.handle) != window:
             return False
         if os.name == "nt":
-            import ctypes
-            from ctypes import wintypes
-            post = ctypes.windll.user32.PostMessageW
-            post.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            post = _windows_user32().PostMessageW
             return bool(post(window.handle, 0x0010, 0, 0))  # WM_CLOSE
         try:
             from Xlib import X, error, protocol
@@ -655,14 +741,20 @@ class NativeDesktop:
         if os.name == "nt":
             import ctypes
             from ctypes import wintypes
-            user32 = ctypes.windll.user32
+            user32 = _windows_user32()
             kernel32 = ctypes.windll.kernel32
             hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return False
             title = ctypes.create_unicode_buffer(512)
             user32.GetWindowTextW(hwnd, title, len(title))
             labels.append(title.value)
+            window_class = ctypes.create_unicode_buffer(256)
+            if user32.GetClassNameW(hwnd, window_class, len(window_class)):
+                labels.append(window_class.value)
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
             kernel32.OpenProcess.restype = wintypes.HANDLE
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             handle = kernel32.OpenProcess(0x1000, False, pid.value)

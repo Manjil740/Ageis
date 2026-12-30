@@ -54,8 +54,13 @@ def main() -> int:
             stream = (logs / "launcher.log").open("a", encoding="utf-8")
         else:
             stream = nullcontext(None)
+        # The shortcut uses pythonw to hide the supervisor. Child processes use
+        # console Python with CREATE_NO_WINDOW so piped stdio works reliably.
+        executable = Path(sys.executable)
+        if os.name == "nt" and executable.name.casefold() == "pythonw.exe":
+            executable = executable.with_name("python.exe")
         with stream as error_output:
-            process = subprocess.Popen([sys.executable, "-m", "main", "background" if background else "assistant"], cwd=root, env=environment,
+            process = subprocess.Popen([str(executable), "-m", "main", "background" if background else "assistant"], cwd=root, env=environment,
                                        stdin=subprocess.DEVNULL if background else None,
                                        stdout=subprocess.DEVNULL if background else None,
                                        stderr=error_output,

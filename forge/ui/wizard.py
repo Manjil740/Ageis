@@ -194,7 +194,8 @@ class Wizard:
             if not candidate.is_file():
                 continue
             check = "import numpy, kokoro_onnx; import forge.voice.local" + ("; import piper" if config.voice_tts_engine == "piper" else "")
-            result = subprocess.run([str(candidate), "-c", check], cwd=SOURCE_ROOT, capture_output=True, timeout=15)
+            result = subprocess.run([str(candidate), "-c", check], cwd=SOURCE_ROOT, capture_output=True, timeout=15,
+                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             if result.returncode == 0:
                 python = candidate
                 break
@@ -280,7 +281,8 @@ with wave.open(sys.argv[1], "wb") as output:
                     "values['data_dir'] = Path(values['data_dir']); prepare_voice_models(Config(**values))"
                 )
                 result = subprocess.run([sys.executable, "-c", script], input=json.dumps(values), text=True,
-                                        capture_output=True, env=environment, check=False)
+                                        capture_output=True, env=environment, check=False,
+                                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
                 if result.returncode:
                     raise ConfigError(result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "Voice asset preparation failed")
                 with self.lock:

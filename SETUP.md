@@ -4,9 +4,11 @@ Forge uses Ollama locally and keeps the voice and desktop libraries optional. In
 
 ## 1. Install Forge
 
-For a guided installation, use `python3 install.py` on Linux or `py -3 install.py` on Windows. Keep the default starter profile or customize the location, models, voice, audio devices, features and privacy preferences. The default wake phrase is **Forge** and the installer enables desktop background startup. During setup, select background wake listening, name, optional gender, speaking style and greeting. Click **Preview selected voice** to hear the chosen voice before installation, then adjust its speed and sentence pauses if needed. Ask Forge about itself, its current model, voice, wake phrase and enabled capabilities. The sign-in assistant runs hidden without a terminal or application shortcut. Say “Forge” or “Hey Forge”, speak naturally, and say “bye” to return it to standby. Open Forge from the application menu for controls, or say “Forge, open settings” to personalize it. The wizard reuses installed Ollama assets and directs you to the official Ollama installer when required. The following steps describe a manual installation for development.
+For a guided installation, use `python3 install.py` on Linux or `py -3 install.py` on Windows. Keep the default starter profile or customize the location, models, voice, audio devices, features and privacy preferences. The default wake phrase is **Forge** and the installer enables desktop background startup. During setup, select background wake listening, name, optional gender, speaking style and greeting. Click **Preview selected voice** to hear the chosen voice before installation, then adjust its speed and sentence pauses if needed. Ask Forge about itself, its current model, voice, wake phrase and enabled capabilities. The sign-in assistant runs hidden without a terminal or tray icon. Say “Forge” or “Hey Forge”, speak naturally, and say “bye” to return it to standby. Open Forge from the application menu for controls, or say “Forge, open settings” to personalize it. The wizard reuses installed Ollama assets and directs you to the official Ollama installer when required. The following steps describe a manual installation for development.
 
 ### Windows (PowerShell)
+
+The managed Windows installer uses native application and sign-in shortcuts, created with Windows PowerShell. Native Windows testing remains pending; shortcut and package-download contracts have been exercised with simulated Windows services on Linux.
 
 Run these commands from the Forge project directory.
 

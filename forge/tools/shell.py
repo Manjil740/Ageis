@@ -240,7 +240,7 @@ def _kill_process_tree(process: subprocess.Popen[bytes]) -> None:
             subprocess.run(
                 [str(taskkill), "/PID", str(process.pid), "/T", "/F"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=3, check=False,
+                timeout=3, check=False, creationflags=subprocess.CREATE_NO_WINDOW,
             )
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -291,7 +291,7 @@ def execute_command(context: ToolContext, args: JsonObject) -> ToolResult:
         stderr=subprocess.PIPE,
         shell=False,
         start_new_session=os.name != "nt",
-        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+        creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0,
     )
     timed_out = False
     try:

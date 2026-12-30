@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+import base64
 import json
 import hashlib
 import os
@@ -84,7 +85,8 @@ def hardware_summary() -> JsonObject:
     if shutil.which("nvidia-smi"):
         try:
             result = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                                    capture_output=True, text=True, timeout=2, check=False)
+                                    capture_output=True, text=True, timeout=2, check=False,
+                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             if result.returncode == 0 and result.stdout.strip():
                 gpu = result.stdout.strip().splitlines()[0]
         except (OSError, subprocess.TimeoutExpired):
@@ -93,7 +95,8 @@ def hardware_summary() -> JsonObject:
     try:
         # Some audio drivers block during enumeration, so bound the probe independently.
         probe = subprocess.run([sys.executable, "-c", "import json,sounddevice; print(json.dumps(list(sounddevice.query_devices())))"],
-                               capture_output=True, text=True, timeout=4, check=True)
+                               capture_output=True, text=True, timeout=4, check=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         for device in json.loads(probe.stdout):
             name = str(device["name"])
             if device["max_input_channels"] and name not in inputs:
@@ -213,7 +216,7 @@ def _run(command: list[str], cwd: Path, progress: Progress, cancel: threading.Ev
     process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True, errors="replace",
                                start_new_session=os.name != "nt",
-                               creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+                               creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0)
     def output() -> None:
         assert process.stdout is not None
         for line in process.stdout:
@@ -227,7 +230,9 @@ def _run(command: list[str], cwd: Path, progress: Progress, cancel: threading.Ev
         if cancel.wait(0.15):
             try:
                 if os.name == "nt":
-                    process.send_signal(signal.CTRL_BREAK_EVENT)
+                    # Hidden Windows processes have no console to receive CTRL_BREAK.
+                    from forge.tools.shell import _kill_process_tree
+                    _kill_process_tree(process)
                 else:
                     os.killpg(process.pid, signal.SIGTERM)
             except (OSError, ValueError):
@@ -546,7 +551,7 @@ def install_forge(
 def _shortcut_location(startup: bool, background: bool = True) -> Path:
     if os.name == "nt":
         base = Path(os.environ.get("APPDATA", str(Path.home()))) / "Microsoft/Windows/Start Menu/Programs"
-        name = "Forge.vbs" if background else "Forge.cmd"
+        name = "Forge.lnk" if background else "Forge.cmd"
         return base / "Startup" / name if startup else base / name
     base = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "autostart" if startup else (
         Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "applications"
@@ -554,31 +559,94 @@ def _shortcut_location(startup: bool, background: bool = True) -> Path:
     return base / "forge-assistant.desktop"
 
 
+def _shortcut_paths(startup: bool) -> set[Path]:
+    paths = {_shortcut_location(startup, True), _shortcut_location(startup, False)}
+    if os.name == "nt":
+        # Existing releases used a VBScript launcher. Only remove an unchanged,
+        # recorded shortcut when migrating an installation.
+        paths.add(_shortcut_location(startup, True).with_suffix(".vbs"))
+    return paths
+
+
+def _shortcut_identity(path: Path) -> str:
+    if path.suffix.casefold() == ".lnk":
+        return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    return path.read_text(encoding="utf-8")
+
+
+def _owned_shortcut(path: Path, expected: object) -> bool:
+    if not isinstance(expected, str) or path.is_symlink() or not path.is_file():
+        return False
+    try:
+        return _shortcut_identity(path) == expected
+    except (OSError, UnicodeError):
+        return False
+
+
+def _create_windows_link(path: Path, root: Path, startup: bool) -> str:
+    """Create a native Windows shell link without requiring the VBScript engine."""
+    powershell = shutil.which("powershell.exe")
+    if not powershell:
+        raise ConfigError("Windows PowerShell is needed to create the Forge application and sign-in shortcuts.")
+    python = _python(root).with_name("pythonw.exe")
+    if not python.is_file():
+        raise ConfigError("The installed Python environment has no pythonw.exe. Repair the Forge installation.")
+    arguments = subprocess.list2cmdline([str(root / "forge_launch.py"), *(["--startup"] if startup else [])])
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def literal(value: str | Path) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
+    with tempfile.TemporaryDirectory(prefix="forge-shortcut-", dir=path.parent) as temporary:
+        link = Path(temporary) / "Forge.lnk"
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "$shell = New-Object -ComObject WScript.Shell\n"
+            f"$link = $shell.CreateShortcut({literal(link)})\n"
+            f"$link.TargetPath = {literal(python)}\n"
+            f"$link.Arguments = {literal(arguments)}\n"
+            f"$link.WorkingDirectory = {literal(root)}\n"
+            "$link.Description = 'Forge local personal assistant'\n"
+            "$link.Save()\n"
+        )
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        try:
+            result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
+                                    creationflags=subprocess.CREATE_NO_WINDOW, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ConfigError(f"Could not create the Forge Windows shortcut: {exc}") from exc
+        if result.returncode or not link.is_file() or link.stat().st_size == 0:
+            raise ConfigError("Windows could not create the Forge shell shortcut. Check PowerShell and Windows Script Host availability.")
+        identity = _shortcut_identity(link)
+        os.replace(link, path)
+    return identity
+
+
 def _create_shortcut(root: Path, manifest: JsonObject, *, startup: bool = False, background: bool = True) -> None:
     path = _shortcut_location(startup, background)
-    target = root / "forge_launch.py"
-    python = _python(root)
-    if os.name == "nt":
-        if background:
-            argument = " --startup" if startup else ""
-            windowless = python.with_name("pythonw.exe")
-            content = f'Set shell = CreateObject("WScript.Shell")\nshell.Run """{windowless}"" ""{target}""{argument}", 0, False\n'
-        else:
-            content = f'@echo off\n"{python}" "{target}"\n'
-    else:
-        def desktop_quote(path: Path) -> str:
-            return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
-        terminal = "false" if background else "true"
-        argument = " --startup" if startup else ""
-        content = f"[Desktop Entry]\nType=Application\nName=Forge\nExec={desktop_quote(python)} {desktop_quote(target)}{argument}\nTerminal={terminal}\nCategories=Utility;\n"
     previous = manifest.get("shortcuts", {})
     if not isinstance(previous, dict):
         previous = {}
     if path.is_symlink() or (path.exists() and str(path) not in previous):
         raise ConfigError("A shortcut with this name already exists; select a different installation or omit shortcuts")
-    if path.is_file() and path.read_text(encoding="utf-8") != previous.get(str(path)):
+    if path.exists() and not _owned_shortcut(path, previous.get(str(path))):
         raise ConfigError("The existing Forge shortcut has been modified; restore or remove it before changing startup.")
-    _atomic_text(path, content)
+
+    if os.name == "nt" and background:
+        content = _create_windows_link(path, root, startup)
+    else:
+        target = root / "forge_launch.py"
+        python = _python(root)
+        if os.name == "nt":
+            content = f'@echo off\n"{python}" "{target}"\n'
+        else:
+            def desktop_quote(value: Path) -> str:
+                return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+            terminal = "false" if background else "true"
+            argument = " --startup" if startup else ""
+            content = f"[Desktop Entry]\nType=Application\nName=Forge\nExec={desktop_quote(python)} {desktop_quote(target)}{argument}\nTerminal={terminal}\nCategories=Utility;\n"
+        _atomic_text(path, content)
     manifest["shortcuts"] = {**previous, str(path): content}
     write_json(root / MANIFEST, manifest)
 
@@ -588,16 +656,23 @@ def _sync_shortcut(root: Path, manifest: JsonObject, *, startup: bool, desired: 
     if not isinstance(previous, dict):
         previous = {}
     chosen = _shortcut_location(startup, background)
-    for path in {_shortcut_location(startup, True), _shortcut_location(startup, False)}:
+    manifest["shortcuts"] = previous
+    # Create the replacement first, so a failed migration keeps the working
+    # legacy launcher available. Refuse to duplicate a user-modified legacy link.
+    if desired:
+        for old in _shortcut_paths(startup) - {chosen}:
+            if (old.exists() or old.is_symlink()) and str(old) in previous and not _owned_shortcut(old, previous[str(old)]):
+                raise ConfigError("A previous Forge shortcut was modified. Review or remove it before creating the replacement.")
+        _create_shortcut(root, manifest, startup=startup, background=background)
+    previous = dict(manifest["shortcuts"])
+    for path in _shortcut_paths(startup):
         if desired and path == chosen:
             continue
-        expected = previous.get(str(path))
-        if isinstance(expected, str) and path.is_file() and not path.is_symlink() and path.read_text(encoding="utf-8") == expected:
+        if _owned_shortcut(path, previous.get(str(path))):
             path.unlink()
             previous.pop(str(path), None)
     manifest["shortcuts"] = previous
-    if desired:
-        _create_shortcut(root, manifest, startup=startup, background=background)
+    write_json(root / MANIFEST, manifest)
 
 
 def _start_background(root: Path) -> None:
@@ -634,6 +709,7 @@ def _launcher_active(root: Path) -> bool:
     try:
         with FileLock(root / ".forge-running.lock", timeout=0):
             (root / ".forge-running").unlink(missing_ok=True)
+            (root / ".forge-ready").unlink(missing_ok=True)
             return False
     except LockTimeoutError:
         return True
@@ -730,9 +806,8 @@ def _uninstall_managed(root: Path, *, delete_data: bool, confirmation: str,
         shutil.rmtree(root / "forge.egg-info")
     for raw, expected in dict(manifest.get("shortcuts", {})).items():
         path = Path(raw)
-        if path in {_shortcut_location(startup, background) for startup in (False, True) for background in (False, True)} and not path.is_symlink():
-            if path.is_file() and path.read_text(encoding="utf-8") == expected:
-                path.unlink()
+        if path in _shortcut_paths(False) | _shortcut_paths(True) and _owned_shortcut(path, expected):
+            path.unlink()
     if delete_data:
         progress("Removing selected recorded and learned data")
         for directory in owned_data:
