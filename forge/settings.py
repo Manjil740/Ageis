@@ -77,6 +77,7 @@ def settings_fields(config: Config) -> list[JsonObject]:
     values = serializable_config(config, redact=True)
     choices = {
         "llm_provider": ["ollama", "openai_compat"],
+        "interface_theme": ["system", "light", "dark"],
         "voice_stt_model": ["tiny", "tiny.en", "base", "base.en", "small", "small.en"],
         "voice_tts_engine": ["auto", "kokoro", "piper"],
         "voice_nepali_recognizer": ["auto", "ratna", "whisper"],
@@ -96,17 +97,23 @@ def settings_fields(config: Config) -> list[JsonObject]:
         "data_dir": "Data location", "llm_url": "Provider endpoint", "llm_api_key": "Provider API key",
         "ipc_token": "IPC token", "voice_end_silence_ms": "End-of-speech delay (ms)",
         "desktop_motion_ms": "Pointer animation duration (ms)",
-        "desktop_close_owned_apps": "Close Forge-opened work applications when finished",
+        "interface_theme": "Appearance",
+        "start_with_system": "Launch Forge when you sign in",
+        "voice_wake_phrase": "Wake phrase",
+        "voice_wake_word": "Enable wake listening",
+        "voice_microphone_muted": "Microphone muted on startup",
+        "app_download_enabled": "Offer trusted application downloads",
         "update_checks": "Check cached application updates in the background",
         "update_check_interval_minutes": "Update check interval (minutes)",
     }
     result: list[JsonObject] = []
     for key, value in values.items():
         group = (
-            "Languages" if key in {"interface_language", "conversation_language"}
+            "Appearance" if key in {"interface_theme", "start_with_system"}
+            else "Languages" if key in {"interface_language", "conversation_language"}
             else "Models and resources" if key.startswith(("llm_", "model_", "ollama_", "max_", "step_", "result_"))
             else "Voice and audio" if key.startswith("voice_")
-            else "Desktop and research" if key.startswith(("desktop_", "research_", "web_", "update_")) or key == "reduce_motion"
+            else "Desktop and research" if key.startswith(("desktop_", "research_", "web_", "update_", "app_download_")) or key == "reduce_motion"
             else "Privacy and storage"
         )
         result.append({

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import numpy as np
@@ -11,8 +12,22 @@ from forge.errors import VoiceError
 from forge.voice.models import VoiceModels, WAKE_FILES
 
 
-WAKE_PHRASE = "Hey Jarvis"
+WAKE_PHRASE = "Forge"
+LEGACY_WAKE_PHRASE = "Hey Jarvis"
 WAKE_FRAME_SAMPLES = 1280
+
+
+def wake_command(text: str, phrase: str) -> str | None:
+    """Return a command only after an exact spoken wake phrase at the start."""
+    words = re.findall(r"[A-Za-z0-9]+", phrase)
+    if not words:
+        return None
+    pattern = r"\b" + r"[\s,\-]+".join(re.escape(word) for word in words) + r"\b"
+    prefix = r"(?:hey[\s,\-]+)?" if words[0].casefold() != "hey" else ""
+    match = re.match(r"^\s*" + prefix + pattern, text, re.I)
+    if match is None:
+        return None
+    return text[match.end():].strip(" \t\r\n,.:;!?-")
 
 
 class WakeDetector:

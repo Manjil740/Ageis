@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import sys
 
 from forge.errors import ToolError
@@ -71,7 +72,12 @@ def prepare_tests(context: ToolContext, args: JsonObject) -> JsonObject:
 
 
 def run_tests(context: ToolContext, args: JsonObject) -> ToolResult:
-    return execute_command(context, args)
+    result = execute_command(context, args)
+    if args.get("runner") == "unittest" and isinstance(result.data, dict):
+        output = str(result.data.get("stdout", "")) + "\n" + str(result.data.get("stderr", ""))
+        if re.search(r"\bRan 0 tests?\b", output):
+            return ToolResult.failure("No unittest tests were discovered", data=result.data, meta={"code": "no_tests"})
+    return result
 
 
 TOOLS = (

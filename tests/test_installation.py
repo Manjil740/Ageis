@@ -120,5 +120,7 @@ def test_release_wizard_focuses_on_english(tmp_path, monkeypatch):
     fields = {field["key"]: field for field in wizard.state()["fields"]}
     assert "conversation_language" not in fields and "voice_nepali_recognizer" not in fields
     assert fields["voice_language"]["choices"] == ["auto", "en-us", "en-gb"]
-    assert fields["desktop_close_owned_apps"]["value"] is True
+    assert "desktop_close_owned_apps" not in fields
+    assert fields["voice_wake_phrase"]["value"] == "Forge"
+    assert fields["voice_wake_word"]["value"] is True
 

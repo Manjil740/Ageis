@@ -11,7 +11,9 @@ import secrets
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
+import zipfile
 from urllib.parse import urlsplit
 
 from forge.config import Config, load_config
@@ -20,10 +22,12 @@ from forge.i18n import CATALOGUES
 from forge.languages import LANGUAGES
 from forge.install_manager import (
     MANIFEST, attach_data, data_locations, default_data_dir, default_install_dir, hardware_summary,
-    install_forge, uninstall_forge, _manifest,
+    install_forge, uninstall_forge, _manifest, _sync_shortcut,
 )
+from forge.storage import write_json
 from forge.settings import merge_values, save_configuration, settings_fields
-from forge.setup import PROFILES
+from forge.setup import PROFILES, pull_models
+from forge.memory.facts import FactStore, SUMMARY_PREFIX, validate_fact_key
 
 
 _ASSETS = Path(__file__).with_name("wizard_assets")
@@ -56,8 +60,12 @@ class Wizard:
             config = self.config()
             hardware = self.hardware
             fields = [field for field in settings_fields(config) if field["key"] not in {
-                "interface_language", "conversation_language", "voice_stt_language", "voice_nepali_recognizer", "voice_nepali_speaker",
+                "interface_language", "conversation_language", "voice_stt_language", "voice_nepali_recognizer", "voice_nepali_speaker", "desktop_close_owned_apps",
             }]
+            if self.mode == "install":
+                fields = [field for field in fields if field["key"] != "voice_wake_word"]
+            if self.mode != "settings" or not (self.root / MANIFEST).is_file():
+                fields = [field for field in fields if field["key"] != "start_with_system"]
             for field in fields:
                 if field["key"] == "voice_language":
                     field["choices"] = ["auto", "en-us", "en-gb"]
@@ -65,25 +73,68 @@ class Wizard:
                         field["value"] = "en-us"
             # The installation wizard also runs before dependencies are installed.
             voice_assets = dict.fromkeys(LANGUAGES, False)
+            english_voices = ["af_heart", "af_bella", "af_nicole", "af_sarah", "am_adam", "am_michael", "bf_emma", "bf_isabella", "bm_george", "bm_lewis"]
             try:
                 from forge.voice.models import VoiceModels
             except ImportError:
                 pass
             else:
                 models = VoiceModels.from_config(config)
+                try:
+                    with zipfile.ZipFile(models.voices) as archive:
+                        available = [name.removesuffix(".npy") for name in archive.namelist()
+                                     if name.endswith(".npy") and name.startswith(("af_", "am_", "bf_", "bm_"))]
+                        if available:
+                            english_voices = sorted(available)
+                except (OSError, zipfile.BadZipFile):
+                    pass
                 voice_assets = {code: models.whisper_ready() and models.language_ready(code, config.voice_tts_engine) for code in LANGUAGES}
             for field in fields:
+                if field["key"] == "voice_name":
+                    field["choices"] = list(dict.fromkeys([*english_voices, str(field["value"])]))
                 if field["key"] in {"voice_input_device", "voice_output_device"}:
                     devices = hardware["input_devices" if field["key"] == "voice_input_device" else "output_devices"]
                     if len(devices) > 1:
                         field["choices"] = list(dict.fromkeys([*devices, str(field["value"])]))
-            return {"mode": self.mode, "root": str(self.root), "fields": fields,
+            feature_options = {}
+            if self.mode == "install" and (self.root / MANIFEST).is_file():
+                manifest = _manifest(self.root)
+                stored = manifest.get("features", {})
+                if isinstance(stored, dict):
+                    feature_options = {key: value for key, value in stored.items() if key in _CHOICES and type(value) is bool}
+                feature_options.update({"desktop": manifest.get("desktop_background", True) is True,
+                                        "wake": config.voice_wake_word, "automation": config.desktop_control,
+                                        "startup": config.start_with_system})
+            return {"mode": self.mode, "root": str(self.root), "fields": fields, "feature_options": feature_options,
                     "profiles": {name: {"description": profile.description, "overrides": profile.overrides} for name, profile in PROFILES.items()},
                     "hardware": hardware, "running": self.running,
                     "voice_assets": voice_assets,
                     "data_locations": [item["path"] for item in data_locations(_manifest(self.root))]
                         if self.mode == "uninstall" and (self.root / MANIFEST).is_file() else [],
                     "messages": list(self.messages), "result": self.result, "error": self.error}
+
+    def memory(self) -> dict:
+        if self.mode != "settings":
+            raise ConfigError("Memory editing is available in Settings")
+        facts = FactStore(self.config().memory_dir).all()
+        return {"facts": [fact.to_dict() for key, fact in sorted(facts.items()) if not key.startswith(SUMMARY_PREFIX)],
+                "plan_summaries": sum(key.startswith(SUMMARY_PREFIX) for key in facts)}
+
+    def edit_memory(self, payload: dict) -> None:
+        if self.mode != "settings" or self.running or self.voice_status["running"]:
+            raise ConfigError("Memory editing is unavailable during an operation")
+        key = payload.get("key")
+        validate_fact_key(key)
+        from forge.memory.search import VectorStore
+        store = FactStore(self.config().memory_dir)
+        if payload.get("action") == "forget":
+            store.forget(key)
+            VectorStore(self.config().memory_dir).forget(key)
+        elif payload.get("action") == "save" and "value" in payload:
+            store.put(key, payload["value"])
+            VectorStore(self.config().memory_dir).forget(key)
+        else:
+            raise ConfigError("Choose save or forget")
 
     def progress(self, message: str) -> None:
         with self.lock:
@@ -103,9 +154,9 @@ class Wizard:
     def start_voice_test(self, payload: dict) -> None:
         kind = payload.get("kind")
         settings = payload.get("settings", {})
-        if self.mode != "settings" or kind not in {"microphone", "speaker", "download"} or not isinstance(settings, dict):
+        if self.mode != "settings" or kind not in {"microphone", "speaker", "wake", "download", "models"} or not isinstance(settings, dict):
             raise ConfigError("Audio testing is available in the installed settings interface")
-        config = merge_values(self.config(), {key: value for key, value in settings.items() if key.startswith("voice_") or key in {"conversation_language", "interface_language"}}, self.root)
+        config = merge_values(self.config(), {key: value for key, value in settings.items() if key.startswith(("voice_", "model_")) or key in {"conversation_language", "interface_language", "llm_provider", "ollama_url"}}, self.root)
         with self.lock:
             if self.running or self.voice_status["running"]:
                 raise ConfigError("Another operation is already running")
@@ -114,6 +165,15 @@ class Wizard:
 
     def _voice_test(self, kind: str, config: Config) -> None:
         try:
+            if kind == "models":
+                if config.llm_provider != "ollama":
+                    raise ConfigError("Model preparation is available for local Ollama.")
+                with self.lock:
+                    self.voice_status["message"] = "Preparing selected Ollama models…"
+                pull_models(config)
+                with self.lock:
+                    self.voice_status["message"] = "Selected models are ready."
+                return
             if kind == "download":
                 language = config.conversation_language if config.conversation_language != "auto" else config.interface_language
                 with self.lock:
@@ -148,6 +208,16 @@ class Wizard:
                 selected = config.conversation_language if config.conversation_language != "auto" else config.interface_language
                 voice.speak(LANGUAGES[selected].sample)
                 message = "Speaker test completed. Confirm that you heard the voice."
+            elif kind == "wake":
+                voice.prewarm()
+                deadline = time.monotonic() + 10
+                activation = voice.wait_for_wake_word(lambda: time.monotonic() >= deadline)
+                if activation is None:
+                    message = f'Wake phrase "{config.voice_wake_phrase}" was not detected. Try again or choose a distinct phrase.'
+                else:
+                    message = f'Wake phrase "{config.voice_wake_phrase}" detected.'
+                    if activation:
+                        message += " Inline request recognized: " + activation
             else:
                 voice.prewarm()
                 audio = voice.record()
@@ -175,13 +245,21 @@ class Wizard:
                 values = payload.get("settings", {})
                 if not isinstance(values, dict):
                     raise ConfigError("Settings must be a JSON object")
-                config = merge_values(self.config(), values, Path(location).expanduser().resolve())
+                selected_root = Path(location).expanduser().resolve()
+                if self.mode == "install" and selected_root != self.root and (selected_root / MANIFEST).is_file():
+                    raise ConfigError("Load the selected existing installation before upgrading to preserve its settings.")
+                config = merge_values(self.config(), values, selected_root)
                 if self.mode == "settings":
                     if (self.root / MANIFEST).is_file():
                         manifest = _manifest(self.root)
+                        if config.start_with_system != self.config().start_with_system and "start_with_system" in values:
+                            if config.start_with_system and not manifest.get("desktop_background", False):
+                                raise ConfigError("Install the desktop option before enabling background startup.")
+                            _sync_shortcut(self.root, manifest, startup=True, desired=config.start_with_system, background=True)
+                            write_json(self.root / MANIFEST, manifest)
                         attach_data(self.root, manifest, config.data_dir)
                     save_configuration(self.root, config)
-                    self.progress("Settings saved. Restart open Forge sessions to apply them.")
+                    self.progress("Settings saved. The background assistant reloads changes when idle.")
                     result = {"saved": True}
                 else:
                     selected = payload.get("options", {})
@@ -240,6 +318,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.wizard.state())
             except ForgeError as exc:
                 self._json(400, {"error": str(exc)})
+        elif route == "api/memory":
+            try:
+                self._json(200, self.server.wizard.memory())
+            except ForgeError as exc:
+                self._json(400, {"error": str(exc)})
         elif route == "api/voice-test":
             with self.server.wizard.lock:
                 self._json(200, dict(self.server.wizard.voice_status))
@@ -268,12 +351,14 @@ class _Handler(BaseHTTPRequestHandler):
                 self.server.wizard.start(payload)
             elif route == "api/voice-test":
                 self.server.wizard.start_voice_test(payload)
+            elif route == "api/memory":
+                self.server.wizard.edit_memory(payload)
             elif route == "api/cancel":
                 self.server.wizard.cancel.set()
             elif route == "api/recheck":
                 self.server.wizard.hardware = hardware_summary()
             elif route == "api/inspect":
-                if self.server.wizard.running or self.server.wizard.mode != "uninstall":
+                if self.server.wizard.running or self.server.wizard.mode not in {"install", "uninstall"}:
                     raise ConfigError("Inspection is unavailable during an operation")
                 root = Path(str(payload.get("root", ""))).expanduser().resolve()
                 _manifest(root)

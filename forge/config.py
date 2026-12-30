@@ -45,6 +45,8 @@ class Config:
     llm_api_key: str = field(default="", repr=False)
     ollama_url: str = "http://localhost:11434"
     interface_language: str = "en"
+    interface_theme: str = "system"
+    start_with_system: bool = True
     conversation_language: str = "en"
     voice_stt_model: str = "base"
     voice_name: str = "af_heart"
@@ -52,7 +54,9 @@ class Config:
     voice_threads: int = 2
     voice_max_seconds: int = 30
     voice_tts_engine: str = "auto"
-    voice_wake_word: bool = False
+    voice_wake_word: bool = True
+    voice_wake_phrase: str = "Forge"
+    voice_microphone_muted: bool = False
     voice_wake_threshold: int = 60
     reduce_motion: bool = False
     voice_input_device: str = "default"
@@ -65,9 +69,10 @@ class Config:
     voice_keep_loaded: bool = True
     voice_hotwords: str = ""
     desktop_control: bool = True
-    desktop_close_owned_apps: bool = True
+    desktop_close_owned_apps: bool = False
     desktop_motion_ms: int = 240
     research_enabled: bool = True
+    app_download_enabled: bool = True
     research_save_facts: bool = True
     research_max_sources: int = 5
     update_checks: bool = False
@@ -244,6 +249,11 @@ def _parse_value(name: str, value: object, base_dir: Path) -> object:
         if len(value) > 200 or any(ord(character) < 32 for character in value):
             raise ConfigError(f"{env_name} must contain at most 200 characters of comma-separated names")
         return value.strip()
+    if name == "voice_wake_phrase":
+        phrase = " ".join(value.split())
+        if not re.fullmatch(r"[A-Za-z][A-Za-z ]{2,39}", phrase) or len(phrase.split()) > 5:
+            raise ConfigError(f"{env_name} must be a short English phrase of 3–40 letters and spaces")
+        return phrase
 
     normalized = value.strip()
     if not normalized:
@@ -258,6 +268,8 @@ def _parse_value(name: str, value: object, base_dir: Path) -> object:
         raise ConfigError(f"{env_name} must be tiny, base, small, or their .en variants")
     if name == "voice_tts_engine" and normalized not in {"auto", "kokoro", "piper"}:
         raise ConfigError(f"{env_name} must be auto, kokoro, or piper")
+    if name == "interface_theme" and normalized not in {"system", "light", "dark"}:
+        raise ConfigError(f"{env_name} must be system, light, or dark")
     if name == "voice_nepali_recognizer" and normalized not in {"auto", "ratna", "whisper"}:
         raise ConfigError(f"{env_name} must be auto, ratna, or whisper")
     if name in {"interface_language", "conversation_language", "voice_stt_language"}:

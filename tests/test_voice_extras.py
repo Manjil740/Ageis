@@ -56,7 +56,7 @@ def test_wake_frame_threshold_and_reset(monkeypatch: pytest.MonkeyPatch) -> None
 
 def test_wake_microphone_frames_and_close(tmp_path: Path) -> None:
     updates = []
-    voice = LocalVoice(Config(data_dir=tmp_path), updates.append)
+    voice = LocalVoice(Config(data_dir=tmp_path, voice_wake_phrase="Hey Jarvis"), updates.append)
     frames = []
     closed = []
     resets = []

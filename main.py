@@ -118,6 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
     assistant.add_argument("--no-overlay", action="store_true")
     assistant.add_argument("--language", choices=(*LANGUAGES, "auto"))
     _execution_flags(assistant)
+    commands.add_parser("background", help="Run the console-free desktop assistant with wake listening and tray controls")
     return parser
 
 
@@ -162,10 +163,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         installed_root = Path(__file__).resolve().parent
         managed_root = installed_root if (installed_root / ".forge-install.json").is_file() else None
         if managed_root is not None:
-            from forge.storage import FileLock
+            from forge.storage import FileLock, read_json
             with FileLock(managed_root / ".forge-session-gate.lock", timeout=1):
                 if not (managed_root / ".forge-install.json").is_file() or (managed_root / ".forge-sessions").is_symlink():
                     raise ForgeError("The managed installation is no longer available")
+                manifest = read_json(managed_root / ".forge-install.json")
+                if not isinstance(manifest, dict):
+                    raise ForgeError("The managed installation manifest is invalid.")
+                if manifest.get("status") != "installed" and args.command not in {"setup", "doctor"}:
+                    raise ForgeError("Forge is being installed or repaired. Finish installation before starting it.")
                 session_path = managed_root / ".forge-sessions" / (uuid4().hex + ".lock")
                 session_lock = FileLock(session_path, timeout=0)
                 session_lock.__enter__()
@@ -180,7 +186,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             config = replace(config, voice_tts_engine=args.tts_engine)
         if getattr(args, "language", None) is not None:
             config = replace(config, conversation_language=args.language, voice_stt_language="preferred")
-        elif args.command in {"voice", "assistant", "ask", "new", "doctor"}:
+        elif args.command in {"voice", "assistant", "ask", "new", "doctor", "background"}:
             config = replace(config, interface_language="en", conversation_language="en", voice_stt_language="preferred")
         if args.command == "doctor":
             checks = run_doctor(config)
@@ -196,10 +202,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "overlay":
             from forge.ui.overlay import run_overlay
 
-            return run_overlay(demo=True, reduce_motion=args.reduce_motion or config.reduce_motion)
+            return run_overlay(demo=True, reduce_motion=args.reduce_motion or config.reduce_motion, theme=config.interface_theme)
         if args.command == "settings":
             from forge.ui.wizard import serve_wizard
             return serve_wizard("settings", location=managed_root, open_browser=not args.no_browser)
+        if args.command == "background":
+            from forge.ui.background import run_background
+            return run_background(managed_root or Path.cwd())
 
         service = PlanService(config)
         if args.command in {"assistant", "ask"}:
@@ -243,9 +252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         continue
                     plan = service.create(request)
                     print(f"Plan: {plan.id}\nWorkspace: {plan.workspace}")
-                    result = _run_plan(service, plan.id, args)
-                    if result == 0 and config.desktop_close_owned_apps and assistant.desktop is not None:
-                        print(assistant.close_work_apps())
+                    _run_plan(service, plan.id, args)
                 except ForgeError as exc:
                     print(f"Forge: {exc}", file=sys.stderr)
         if args.command == "ipc":

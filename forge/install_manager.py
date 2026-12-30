@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 import json
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -13,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from uuid import uuid4
@@ -30,7 +32,7 @@ REMOVED = ".forge-removed.json"
 SOURCE_ROOT = Path(__file__).resolve().parent.parent
 _ROOT_FILES = {"main.py", "install.py", "uninstall.py", "forge_launch.py", "pyproject.toml",
                "README.md", "SETUP.md", "TODO.md", "requirements.txt", "prompt.md"}
-_DATA_ENTRIES = {"plans", "memory", "logs", "controls", "voice", "approvals", "research", "notifications",
+_DATA_ENTRIES = {"plans", "memory", "logs", "controls", "voice", "approvals", "research", "notifications", "downloads",
                  "settings.json", "settings.json.lock", ".forge-data.json", "ollama-start.log"}
 Progress = Callable[[str], None]
 
@@ -50,6 +52,10 @@ def ollama_executable() -> str | None:
     if command is None and os.name == "nt":
         candidate = Path(os.getenv("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
         command = str(candidate) if candidate.is_file() else None
+    if command is None and sys.platform.startswith("linux"):
+        for candidate in (Path("/usr/local/bin/ollama"), Path.home() / ".local/bin/ollama"):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
     return command
 
 
@@ -245,7 +251,7 @@ def _python(root: Path) -> Path:
     return root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-def _ensure_venv(root: Path, progress: Progress, cancel: threading.Event) -> None:
+def _ensure_venv(root: Path, progress: Progress, cancel: threading.Event, source: Path = SOURCE_ROOT) -> None:
     if (root / ".venv").is_symlink():
         raise ConfigError("Refusing to use a linked virtual environment")
     if _python(root).is_file():
@@ -261,16 +267,29 @@ def _ensure_venv(root: Path, progress: Progress, cancel: threading.Event) -> Non
     except ConfigError:
         if cancel.is_set():
             raise
-        progress("Using the existing Python pip to prepare the isolated environment")
+        progress("Using an existing Python pip to prepare the isolated environment")
         _run([sys.executable, "-m", "venv", "--without-pip", "--clear", str(root / ".venv")], root, progress, cancel)
-        try:
-            _run([sys.executable, "-m", "pip", "--python", str(_python(root)), "install", "pip"], root, progress, cancel)
-        except ConfigError as exc:
-            raise ConfigError("Python's venv/ensurepip or pip prerequisite is missing. Install the appropriate Python virtual-environment package as the user, then retry.") from exc
+        # Existing development checkouts may have a working pip even when
+        # the distribution's plain system Python omits pip and ensurepip.
+        candidates = list(dict.fromkeys([Path(sys.executable), _python(source)]))
+        last_error: ConfigError | None = None
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            try:
+                _run([str(candidate), "-m", "pip", "--version"], root, progress, cancel)
+                _run([str(candidate), "-m", "pip", "--python", str(_python(root)), "install", "pip"],
+                     root, progress, cancel)
+                return
+            except ConfigError as exc:
+                if cancel.is_set():
+                    raise
+                last_error = exc
+        raise ConfigError("Python's venv/ensurepip or pip prerequisite is missing. Install the appropriate Python virtual-environment package as the user, then retry.") from last_error
 
 
 def _start_local_ollama(config: Config, progress: Progress, cancel: threading.Event) -> None:
-    if config.llm_provider != "ollama" or config.llm_url.rstrip("/") != "http://localhost:11434":
+    if config.llm_provider != "ollama" or config.llm_url.rstrip("/") not in {"http://localhost:11434", "http://127.0.0.1:11434"}:
         return
     opener = build_opener(ProxyHandler({}))
     def ready() -> bool:
@@ -279,7 +298,7 @@ def _start_local_ollama(config: Config, progress: Progress, cancel: threading.Ev
                 return reply.status == 200
         except OSError:
             return False
-    if ready():
+    if cancel.is_set() or ready():
         return
     binary = ollama_executable()
     if binary is None:
@@ -287,9 +306,11 @@ def _start_local_ollama(config: Config, progress: Progress, cancel: threading.Ev
     progress("Starting the existing Ollama installation as the current user")
     config.data_dir.mkdir(parents=True, exist_ok=True)
     with (config.data_dir / "ollama-start.log").open("a", encoding="utf-8") as log:
-        process = subprocess.Popen([binary, "serve"], stdout=log, stderr=log,
-                                   start_new_session=os.name != "nt",
-                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+        environment = os.environ.copy()
+        environment["OLLAMA_HOST"] = "127.0.0.1:11434"
+        process = subprocess.Popen([binary, "serve"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                   env=environment, start_new_session=os.name != "nt",
+                                   creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0)
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline and process.poll() is None and not cancel.is_set():
         if ready():
@@ -297,11 +318,111 @@ def _start_local_ollama(config: Config, progress: Progress, cancel: threading.Ev
         time.sleep(.25)
     if process.poll() is None:
         process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    if cancel.is_set():
+        return
     raise ConfigError("Ollama could not start. Check ollama-start.log or start Ollama from its official application.")
 
 
+def _xcb_package_verified(path: Path) -> bool:
+    """Verify a cached distribution package against APT's local metadata."""
+    try:
+        def query(*command: str) -> str:
+            return subprocess.run(command, check=True, capture_output=True, text=True, timeout=6).stdout.strip()
+        if query("dpkg-deb", "-f", str(path), "Package") != "libxcb-cursor0":
+            return False
+        if query("dpkg-deb", "-f", str(path), "Architecture") != query("dpkg", "--print-architecture"):
+            return False
+        version = query("dpkg-deb", "-f", str(path), "Version")
+        metadata = query("apt-cache", "show", f"libxcb-cursor0={version}")
+        hashes = re.findall(r"^SHA256: ([0-9a-fA-F]{64})$", metadata, re.M)
+        with path.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        return digest in {value.lower() for value in hashes}
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _prepare_x11_library(root: Path, source: Path, progress: Progress, cancel: threading.Event) -> None:
+    """Prepare the optional X11 cursor library in Forge's own environment."""
+    platform = os.environ.get("QT_QPA_PLATFORM", "").split(":", 1)[0]
+    if not sys.platform.startswith("linux") or platform not in {"", "xcb"} or os.environ.get("WAYLAND_DISPLAY") or not os.environ.get("DISPLAY"):
+        return
+    probe = [str(_python(root)), "-c", "from forge.ui.native import prepare_desktop_runtime; prepare_desktop_runtime()"]
+    try:
+        check = subprocess.run(probe, cwd=root, capture_output=True, text=True, timeout=8)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if check.returncode == 0 or "libxcb-cursor0" not in check.stderr:
+        return
+    if not all(shutil.which(name) for name in ("apt-get", "apt-cache", "dpkg", "dpkg-deb")):
+        return
+    progress("Preparing the X11 cursor library inside Forge's private environment")
+    target = root / ".venv" / "forge-native"
+    if target.is_symlink():
+        raise ConfigError("Refusing to use a linked native library directory")
+    cached = source / ".venv" / "forge-native"
+    try:
+        with tempfile.TemporaryDirectory(prefix="forge-x11-", dir=root / ".venv") as temporary:
+            staging = Path(temporary)
+            package = next((path for path in sorted(cached.glob("libxcb-cursor0_*.deb"))
+                            if path.is_file() and not path.is_symlink() and _xcb_package_verified(path)), None)
+            if package is None:
+                _run(["apt-get", "-o", "Acquire::http::Timeout=15", "-o", "Acquire::https::Timeout=15",
+                      "-o", "Acquire::Retries=0", "download", "libxcb-cursor0"], staging, progress, cancel)
+                package = next((path for path in staging.glob("libxcb-cursor0_*.deb") if _xcb_package_verified(path)), None)
+            if package is None:
+                raise ConfigError("The X11 package could not be verified against the configured APT repository")
+            extracted = staging / "extracted"
+            _run(["dpkg-deb", "-x", str(package), str(extracted)], staging, progress, cancel)
+            library = next((path for path in (extracted / "usr" / "lib").glob("*/libxcb-cursor.so.0")
+                            if path.is_file() and path.resolve().is_relative_to(extracted.resolve())), None)
+            if library is None:
+                raise ConfigError("The verified package did not contain a compatible X11 cursor library")
+            destination = target / library.relative_to(extracted)
+            if destination.is_symlink() or any(parent.is_symlink() for parent in destination.parents if parent.is_relative_to(target)):
+                raise ConfigError("Refusing to write a linked private library path")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as handle:
+                temporary_library = Path(handle.name)
+            try:
+                shutil.copy2(library, temporary_library)
+                os.replace(temporary_library, destination)
+            finally:
+                temporary_library.unlink(missing_ok=True)
+        _run(probe, root, progress, cancel)
+        progress("Private X11 cursor library is ready")
+    except (ConfigError, OSError) as exc:
+        if cancel.is_set():
+            raise
+        progress(f"X11 library preparation needs attention: {exc}")
+
+
+def _reuse_cached_voice_models(root: Path, source: Path, options: JsonObject, progress: Progress, cancel: threading.Event) -> None:
+    try:
+        source_data = load_config(base_dir=source).data_dir
+    except ForgeError:
+        source_data = source / "data"
+    if not (source_data / "voice").is_dir():
+        return
+    script = ("from pathlib import Path; import sys; from forge.config import load_config; "
+              "from forge.voice.models import reuse_voice_assets; "
+              "count = reuse_voice_assets(load_config(), Path(sys.argv[1]), include_piper=sys.argv[2] == '1'); "
+              "print(f'Reused {count} existing local speech asset files.' if count else 'No additional reusable speech assets found.')")
+    try:
+        _run([str(_python(root)), "-c", script, str(source_data), "1" if options.get("piper") else "0"], root, progress, cancel)
+    except ConfigError as exc:
+        if cancel.is_set():
+            raise
+        progress(f"Could not reuse the local speech asset cache: {exc}")
+
+
 def _copy_source(source: Path, root: Path, manifest: JsonObject) -> None:
-    files = [source / name for name in sorted(_ROOT_FILES) if (source / name).is_file()]
+    files = [source / name for name in sorted(_ROOT_FILES - {"TODO.md", "prompt.md", "SETUP.md"}) if (source / name).is_file()]
     files += sorted(path for path in (source / "forge").rglob("*") if path.is_file()
                     and "__pycache__" not in path.parts and path.suffix in {".py", ".html", ".css", ".js", ".svg"})
     if source.resolve() == root:
@@ -324,6 +445,10 @@ def install_forge(
     location: str, config: Config, options: JsonObject, progress: Progress,
     cancel: threading.Event, *, source: Path = SOURCE_ROOT,
 ) -> JsonObject:
+    from dataclasses import replace
+    config = replace(config, voice_wake_word=bool(options.get("voice") and options.get("wake", config.voice_wake_word)),
+                     desktop_close_owned_apps=False, desktop_control=bool(options.get("automation") and config.desktop_control),
+                     start_with_system=bool(options.get("desktop") and options.get("startup")))
     root = _safe_root(location)
     data = _safe_root(config.data_dir)
     if root == source.resolve() or data == source.resolve():
@@ -334,7 +459,12 @@ def install_forge(
         raise ConfigError("Install Ollama using the official installer link, start it, then retry Forge setup.")
     root.mkdir(parents=True, exist_ok=True)
     if (root / MANIFEST).exists():
-        manifest = _manifest(root)
+        with FileLock(root / ".forge-session-gate.lock", timeout=1):
+            manifest = _manifest(root)
+            _stop_managed_launcher(root, progress)
+            _check_sessions(root)
+            manifest["status"] = "installing"
+            write_json(root / MANIFEST, manifest)
     else:
         receipt_path = root / REMOVED
         receipt = read_json(receipt_path) if receipt_path.is_file() and not receipt_path.is_symlink() else None
@@ -351,9 +481,11 @@ def install_forge(
     (root / REMOVED).unlink(missing_ok=True)
     progress("Copying Forge application files")
     _copy_source(source, root, manifest)
-    _ensure_venv(root, progress, cancel)
+    _ensure_venv(root, progress, cancel, source)
     python = _python(root)
-    extras = [name for name in ("voice", "desktop", "automation", "wake", "piper") if options.get(name)]
+    extras = [name for name in ("voice", "desktop", "automation", "piper") if options.get(name)]
+    if config.voice_wake_word and config.voice_wake_phrase.casefold() == "hey jarvis":
+        extras.append("wake")
     if "voice" in extras and (config.conversation_language in {"ne", "auto"} or config.voice_tts_engine == "piper") and "piper" not in extras:
         extras.append("piper")
     if "voice" in extras and config.conversation_language in {"ne", "auto"} and config.voice_nepali_recognizer != "whisper":
@@ -361,27 +493,34 @@ def install_forge(
     package = str(root) + ("[" + ",".join(extras) + "]" if extras else "")
     progress("Installing selected Python dependencies")
     _run([str(python), "-m", "pip", "install", "-e", package], root, progress, cancel)
+    if options.get("desktop"):
+        _prepare_x11_library(root, source, progress, cancel)
     attach_data(root, manifest, data)
     save_configuration(root, config)
     initialize_data(config)
     if ".env" not in manifest["files"]:
         manifest["files"].append(".env")
     write_json(root / MANIFEST, manifest)
+    if options.get("voice"):
+        _reuse_cached_voice_models(root, source, options, progress, cancel)
     flags = []
     if options.get("pull_models"):
         flags.append("--pull")
-    for key, flag in (("voice", "--voice-models"), ("wake", "--wake-models"), ("piper", "--piper-models")):
+    for key, flag in (("voice", "--voice-models"), ("piper", "--piper-models")):
         if options.get(key) and options.get("download_voice"):
             flags.append(flag)
+    if config.voice_wake_word and config.voice_wake_phrase.casefold() == "hey jarvis" and options.get("download_voice"):
+        flags.append("--wake-models")
     if flags:
         progress("Preparing selected local models")
         if options.get("pull_models"):
             _start_local_ollama(config, progress, cancel)
         _run([str(python), "-m", "main", "setup", *flags], root, progress, cancel)
-    if options.get("shortcut"):
-        _create_shortcut(root, manifest)
-    if options.get("startup"):
-        _create_shortcut(root, manifest, startup=True)
+    background = bool(options.get("desktop"))
+    manifest["desktop_background"] = background
+    manifest["features"] = {name: options.get(name) is True for name in ("voice", "desktop", "automation", "wake", "piper", "pull_models", "download_voice", "shortcut", "startup")}
+    for startup, desired in ((False, bool(options.get("shortcut"))), (True, bool(options.get("startup")) and background)):
+        _sync_shortcut(root, manifest, startup=startup, desired=desired, background=background)
     manifest["status"] = "installed"
     write_json(root / MANIFEST, manifest)
     progress("Forge is installed. Checking runtime readiness.")
@@ -395,37 +534,84 @@ def install_forge(
         manifest["doctor_ok"] = False
         progress("Forge was installed. Complete any model or Ollama prerequisites reported by doctor.")
     write_json(root / MANIFEST, manifest)
+    if manifest.get("doctor_ok") and options.get("startup") and background:
+        try:
+            _start_background(root)
+            progress("Forge is ready in the background. Use its tray icon to mute, open settings or quit.")
+        except OSError as exc:
+            progress(f"Forge is installed. Start it from the application menu: {exc}")
     return manifest
 
 
-def _shortcut_location(startup: bool) -> Path:
+def _shortcut_location(startup: bool, background: bool = True) -> Path:
     if os.name == "nt":
         base = Path(os.environ.get("APPDATA", str(Path.home()))) / "Microsoft/Windows/Start Menu/Programs"
-        return base / ("Startup/Forge.cmd" if startup else "Forge.cmd")
+        name = "Forge.vbs" if background else "Forge.cmd"
+        return base / "Startup" / name if startup else base / name
     base = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "autostart" if startup else (
         Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "applications"
     )
     return base / "forge-assistant.desktop"
 
 
-def _create_shortcut(root: Path, manifest: JsonObject, *, startup: bool = False) -> None:
-    path = _shortcut_location(startup)
+def _create_shortcut(root: Path, manifest: JsonObject, *, startup: bool = False, background: bool = True) -> None:
+    path = _shortcut_location(startup, background)
     target = root / "forge_launch.py"
     python = _python(root)
     if os.name == "nt":
-        content = f'@echo off\n"{python}" "{target}"\n'
+        if background:
+            windowless = python.with_name("pythonw.exe")
+            content = f'Set shell = CreateObject("WScript.Shell")\nshell.Run """{windowless}"" ""{target}""", 0, False\n'
+        else:
+            content = f'@echo off\n"{python}" "{target}"\n'
     else:
         def desktop_quote(path: Path) -> str:
             return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
-        content = f"[Desktop Entry]\nType=Application\nName=Forge\nExec={desktop_quote(python)} {desktop_quote(target)}\nTerminal=true\nCategories=Utility;\n"
+        terminal = "false" if background else "true"
+        content = f"[Desktop Entry]\nType=Application\nName=Forge\nExec={desktop_quote(python)} {desktop_quote(target)}\nTerminal={terminal}\nCategories=Utility;\n"
     previous = manifest.get("shortcuts", {})
     if not isinstance(previous, dict):
         previous = {}
     if path.is_symlink() or (path.exists() and str(path) not in previous):
         raise ConfigError("A shortcut with this name already exists; select a different installation or omit shortcuts")
+    if path.is_file() and path.read_text(encoding="utf-8") != previous.get(str(path)):
+        raise ConfigError("The existing Forge shortcut has been modified; restore or remove it before changing startup.")
     _atomic_text(path, content)
     manifest["shortcuts"] = {**previous, str(path): content}
     write_json(root / MANIFEST, manifest)
+
+
+def _sync_shortcut(root: Path, manifest: JsonObject, *, startup: bool, desired: bool, background: bool) -> None:
+    previous = manifest.get("shortcuts", {})
+    if not isinstance(previous, dict):
+        previous = {}
+    chosen = _shortcut_location(startup, background)
+    for path in {_shortcut_location(startup, True), _shortcut_location(startup, False)}:
+        if desired and path == chosen:
+            continue
+        expected = previous.get(str(path))
+        if isinstance(expected, str) and path.is_file() and not path.is_symlink() and path.read_text(encoding="utf-8") == expected:
+            path.unlink()
+            previous.pop(str(path), None)
+    manifest["shortcuts"] = previous
+    if desired:
+        _create_shortcut(root, manifest, startup=startup, background=background)
+
+
+def _start_background(root: Path) -> None:
+    if _launcher_active(root):
+        return
+    python = _python(root)
+    if os.name == "nt":
+        python = python.with_name("pythonw.exe")
+    process = subprocess.Popen([str(python), str(root / "forge_launch.py")], cwd=root, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=os.name != "nt", creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    deadline = time.monotonic() + 3
+    while not (root / ".forge-running").is_file() and process.poll() is None and time.monotonic() < deadline:
+        time.sleep(.1)
+    if process.poll() is not None or not (root / ".forge-running").is_file():
+        raise OSError("The background launcher did not start. Open Forge from the application menu after checking its prerequisites.")
 
 
 def backup_data(data: Path, destination: Path) -> None:
@@ -449,6 +635,17 @@ def _launcher_active(root: Path) -> bool:
             return False
     except LockTimeoutError:
         return True
+
+
+def _stop_managed_launcher(root: Path, progress: Progress) -> None:
+    if _launcher_active(root):
+        progress("Requesting Forge to stop")
+        _atomic_text(root / ".forge-stop", "stop\n")
+        deadline = time.monotonic() + 18
+        while _launcher_active(root) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if _launcher_active(root):
+            raise ConfigError("Forge is still running. Quit Forge from its tray or control panel, close Settings, then retry.")
 
 
 def _check_sessions(root: Path) -> None:
@@ -516,14 +713,7 @@ def _uninstall_managed(root: Path, *, delete_data: bool, confirmation: str,
                     for path in paths:
                         if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(source):
                             archive.write(path, f"data-{index}/" + path.relative_to(source).as_posix())
-    if _launcher_active(root):
-        progress("Requesting Forge to stop")
-        _atomic_text(root / ".forge-stop", "stop\n")
-        deadline = time.monotonic() + 10
-        while _launcher_active(root) and time.monotonic() < deadline:
-            time.sleep(0.1)
-        if _launcher_active(root):
-            raise ConfigError("Forge is still running. Close its terminal or settings window, then retry.")
+    _stop_managed_launcher(root, progress)
     _check_sessions(root)
     progress("Removing managed Forge application files")
     for relative in manifest["files"]:
@@ -538,7 +728,7 @@ def _uninstall_managed(root: Path, *, delete_data: bool, confirmation: str,
         shutil.rmtree(root / "forge.egg-info")
     for raw, expected in dict(manifest.get("shortcuts", {})).items():
         path = Path(raw)
-        if path in {_shortcut_location(False), _shortcut_location(True)} and not path.is_symlink():
+        if path in {_shortcut_location(startup, background) for startup in (False, True) for background in (False, True)} and not path.is_symlink():
             if path.is_file() and path.read_text(encoding="utf-8") == expected:
                 path.unlink()
     if delete_data:
@@ -558,7 +748,7 @@ def _uninstall_managed(root: Path, *, delete_data: bool, confirmation: str,
                 if isinstance(marker, dict) and marker.get("id") == location["id"] and marker.get("owner_root") in (None, str(root)):
                     write_json(marker_path, {"id": location["id"], "owner_root": None})
     write_json(root / REMOVED, {"version": 1, "root": str(root), "data_locations": [] if delete_data else locations})
-    for path in (root / ".forge-stop", root / ".forge-running.lock", root / MANIFEST):
+    for path in (root / ".forge-stop", root / ".forge-show", root / ".forge-running.lock", root / MANIFEST):
         path.unlink(missing_ok=True)
     for parent in sorted({(root / str(relative)).parent for relative in manifest["files"]}, key=lambda path: len(path.parts), reverse=True):
         cache = parent / "__pycache__"

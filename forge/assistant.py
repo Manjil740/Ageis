@@ -13,7 +13,7 @@ import threading
 from typing import Callable
 
 from forge.desktop import Application, NativeDesktop, browser_request, installed_apps, normalize, open_visible
-from forge.errors import ForgeError, LLMError
+from forge.errors import ForgeError, LLMConnectionError, LLMHTTPError, LLMError
 from forge.i18n import tr
 from forge.languages import LANGUAGES, aliases_for_app, canonical_app_name, compound_request, conversation_code, local_app_query, clean_text, spoken_command
 from forge.llm.jsonmode import parse_json
@@ -82,21 +82,24 @@ class Assistant:
     def __init__(
         self, service: PlanService, *, graphical: bool = True,
         consent: Callable[[ConsentRequest], bool] | None = None,
+        choose_application: Callable[[list[Application]], Application | None] | None = None,
     ) -> None:
         self.service = service
         self.graphical = graphical
         self.language = conversation_code(service.config.conversation_language, fallback=service.config.interface_language)
-        self.consent = consent or (lambda request: ask(request, graphical=graphical, language=self.language))
-        self.notify = lambda title, detail: notify(tr(self.language, title), detail, graphical=graphical, language=self.language)
+        self.consent = consent or (lambda request: ask(request, graphical=graphical, language=self.language, theme=self.service.config.interface_theme))
+        self.notify = lambda title, detail: notify(tr(self.language, title), detail, graphical=graphical, language=self.language, theme=self.service.config.interface_theme)
         self.researcher = Researcher(service, self.consent, self.notify)
         self.researcher.language = self.language
         self.last_question: str | None = None
         self.last_research: ResearchResult | None = None
+        self.transparent_research = False
         self.desktop: NativeDesktop | None = None
         self._apps: list[Application] | None = None
         self._update_stop = threading.Event()
         self._update_worker: threading.Thread | None = None
         self.authorization_pending = False
+        self.choose_application = choose_application
 
     def set_language(self, detected: str | None = None, text: str = "") -> str:
         config = self.service.config
@@ -121,12 +124,6 @@ class Assistant:
 
     def close(self, *, cleanup: bool = True) -> None:
         self._update_stop.set()
-        if cleanup and self.service.config.desktop_close_owned_apps and not self.authorization_pending:
-            try:
-                if self.desktop is not None:
-                    print(self.close_work_apps(), flush=True)
-            except ForgeError as exc:
-                print(str(exc), flush=True)
 
     def close_work_apps(self) -> str:
         if self.desktop is None:
@@ -216,6 +213,8 @@ class Assistant:
         return ", ".join(words)
 
     def _alternative(self, choices: list[Application]) -> Application | None:
+        if getattr(self, "choose_application", None) is not None:
+            return self.choose_application(choices)
         print(tr(self.language, "Installed alternatives:"))
         for index, app in enumerate(choices, 1):
             print(f"  {index}. {app.name}")
@@ -268,19 +267,35 @@ class Assistant:
         return None
 
     def _open(self, name: str) -> str:
-        if not self.service.config.desktop_control:
-            return tr(self.language, "Visible desktop control is disabled in settings.")
         # Refresh inventory before an action, since apps may have been installed or removed.
         self._apps = installed_apps()
+        generic = normalize(name) in {"browser", "web browser"}
+        available = any(app.matches(name) or generic and app.browser for app in self.apps)
+        if not available:
+            if browser_request(name):
+                choices = [app for app in self.apps if app.browser]
+                if choices:
+                    alternative = self._alternative(choices)
+                    if alternative is not None:
+                        name = alternative.name
+                        available = True
+            if not available:
+                return self._download_app(name)
+        if not self.service.config.desktop_control:
+            return tr(self.language, "Visible desktop control is disabled in settings.")
         if self.desktop is None:
             self.desktop = NativeDesktop(self.service.config)
         return open_visible(name, self.service.config, backend=self.desktop, apps=self.apps,
                             choose_alternative=self._alternative, language=self.language)
 
+    def _download_app(self, name: str) -> str:
+        from forge.app_download import AppDownloader
+        return AppDownloader(self.service.config, self.consent, getattr(self, "choose_application", None)).find_and_download(name)
+
     def _research(self, question: str, *, deep: bool = False, transparent: bool = False, source_urls: list[str] | None = None) -> str:
         self.last_question = question
         self.researcher.language = self.language
-        self.last_research = self.researcher.research(question, deep=deep, transparent=transparent, source_urls=source_urls)
+        self.last_research = self.researcher.research(question, deep=deep, transparent=transparent or getattr(self, "transparent_research", False), source_urls=source_urls)
         return self.last_research.answer
 
     def _question(self, question: str) -> str:
@@ -326,6 +341,11 @@ class Assistant:
             ))
             if isinstance(response, dict) and response.get("needs_research") is False and isinstance(response.get("answer"), str) and response["answer"].strip():
                 return response["answer"]
+        except LLMConnectionError:
+            return "The configured AI model is unavailable or still starting. Check the model connection in Settings and retry."
+        except LLMHTTPError as exc:
+            if exc.status_code == 404:
+                return "The selected AI model could not be found. Prepare it in Settings and retry."
         except (LLMError, ValueError):
             pass
         return self._research(question)
@@ -355,10 +375,15 @@ class Assistant:
             return tr(self.language, "Forge is paused while you control authentication. Close the trusted prompt, then type 'authorization complete' or 'cancel authorization'.")
         if self.language == "en" and (answer := arithmetic_answer(text)) is not None:
             return answer
-        if clean_text(text) in {"done", "all done", "i'm done", "im done", "finished", "work done", "finish work", "close work apps", "close the work apps", "काम सकियो", "काम सकियो बन्द गर", "काम पूरा भयो", "काम खत्म", "工作完成", "terminé", "trabajo terminado", "travail terminé", "lavoro finito"}:
+        if clean_text(text) in {"close work apps", "close the work apps", "close apps you opened", "close forge opened windows", "काम सकियो बन्द गर"}:
             return self.close_work_apps()
+        if clean_text(text) in {"done", "all done", "i'm done", "im done", "finished", "work done", "finish work"}:
+            return "All right. Your applications are still available."
         if (name := close_app_query(text)) is not None:
             return self._close_app(name)
+        download = re.fullmatch(r"(?:please\s+)?download\s+([^/\\:;\r\n]{1,64})", text, re.I)
+        if download:
+            return self._download_app(download.group(1).strip())
         name = app_query(text)
         if name is not None:
             return self._open(name)
@@ -371,19 +396,23 @@ class Assistant:
         localized_update = re.fullmatch(r"(.+?)\s+(?:अपडेट गर|अपडेट गर्नुहोस्|अपडेट करो)", text, re.I) or re.fullmatch(r"(?:更新|actualiza|mets à jour|aggiorna)\s*(.+)", text, re.I)
         if localized_update and any(app.matches(canonical_app_name(localized_update[1])) for app in self.apps):
             return self._updates("update " + canonical_app_name(localized_update[1]))
-        if lower in {"transparent mode", "show sources", "show research", "पारदर्शी मोड", "स्रोत देखाउनुहोस्", "स्रोत देखाऊ", "स्रोत दिखाओ", "透明模式", "mostrar fuentes", "afficher les sources", "mostra fonti"}:
+        if lower in {"transparent mode", "transparency mode", "transparancy mode", "show sources", "show research", "पारदर्शी मोड", "स्रोत देखाउनुहोस्", "स्रोत देखाऊ", "स्रोत दिखाओ", "透明模式", "mostrar fuentes", "afficher les sources", "mostra fonti"}:
+            self.transparent_research = True
             if self.last_research is None:
-                return tr(self.language, "No research session has been completed yet.")
+                return "Transparent research is enabled. Tell me what you want me to research."
             self.researcher.reveal(self.last_research)
             return self.last_research.answer
+        if lower in {"disable transparent mode", "disable transparency mode", "background research mode"}:
+            self.transparent_research = False
+            return "Background research is enabled."
         if lower in {"research deeper", "do more research", "research in more detail", "deep research", "थप अनुसन्धान गर", "विस्तृत अनुसन्धान गर्नुहोस्", "अझ खोज", "और शोध करो", "深入研究", "investiga más", "approfondir la recherche", "approfondisci"}:
             if self.last_question is None:
                 return tr(self.language, "Tell me what topic you want me to research.")
             return self._research(self.last_question, deep=True)
-        transparent = any(term in lower for term in ("transparent mode", "पारदर्शी मोड", "पारदर्शी मोडमा", "透明模式", "modo transparente", "mode transparent", "modalità trasparente"))
+        transparent = any(term in lower for term in ("transparent mode", "transparency mode", "transparancy mode", "पारदर्शी मोड", "पारदर्शी मोडमा", "透明模式", "modo transparente", "mode transparent", "modalità trasparente"))
         if lower.startswith(("research ", "deep research ", "look up ", "search the internet ", "search online ")):
             question = re.sub(r"^(?:deep research|research|look up|search the internet|search online)\s+", "", text, flags=re.I)
-            question = re.sub(r"\b(?:in )?transparent mode\b", "", question, flags=re.I).strip(" ,")
+            question = re.sub(r"\b(?:in )?(?:transparent|transparency|transparancy) mode\b", "", question, flags=re.I).strip(" ,")
             if not question:
                 question = self.last_question or ""
             return self._research(question, deep=lower.startswith("deep research"), transparent=transparent) if question else tr(self.language, "What topic should I research?")

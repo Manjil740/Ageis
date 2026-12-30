@@ -22,11 +22,12 @@ from forge.errors import (
 from forge.events import Event, EventBus
 from forge.llm.base import DEFAULT_MAX_TOKENS, Provider
 from forge.llm.jsonmode import complete_validated_json
-from forge.llm.ollama import OllamaProvider
+from forge.llm.ollama import OllamaProvider, is_compact_ollama
 from forge.llm.openai_compat import OpenAICompatibleProvider
 from forge.llm.router import LLMRouter, TaskType
 from forge.memory.search import Memory
 from forge.planner.prompts import argument_prompt, think_prompt
+from forge.planner.project import generate_python_source, implementation_repair, project_metadata, ProjectFile
 from forge.planner.parallel import ready_batch
 from forge.planner.recovery import EffectState, assess_effect, capture_effect
 from forge.planner.replanner import ReplanAction, ReplanPatch, apply_patch, request_replan
@@ -504,9 +505,26 @@ class _Run:
         if not isinstance(known, dict):
             raise TemplateError("Tool arguments must resolve to a JSON object")
         if step.deferred:
-            system, user = argument_prompt(
-                self.plan, step, self.registry.get(step.tool).schema, known, self._prior_failure(step)
-            )
+            provider = self.executor.router.provider_for(TaskType.ARG_FILL)
+            path = known.get("path")
+            if (is_compact_ollama(provider) and step.tool == "write_file" and isinstance(path, str)
+                    and path.endswith(".py") and "content" not in known):
+                prior_failure = self._prior_failure(step)
+                context_tokens = provider.context_tokens or 4096
+                implementation_count = sum(
+                    item.tool == "write_file" and isinstance(item.args.get("path"), str)
+                    and item.args["path"].endswith(".py") and not ProjectFile(item.args["path"], "").is_test
+                    for item in self.plan.steps)
+                if project_metadata(self.plan) is not None and implementation_count == 1 and len(self.plan.goal) <= 1800 and not prior_failure:
+                    context_tokens = min(context_tokens, 2048)
+                selected = replace(provider, temperature=0.0, reject_truncated=True, stop=("\n```",), context_tokens=context_tokens)
+                content = generate_python_source(_GuardedProvider(selected, self._guard), self.plan, step, self.context,
+                    path, prior_failure, context_tokens=context_tokens)
+                arguments = self.registry.validate_args(step.tool, {**known, "content": content})
+                self._checkpoint("step.prepared", step, attempt, arguments=arguments)
+                return arguments
+
+            system, user = argument_prompt(self.plan, step, self.registry.get(step.tool).schema, known, self._prior_failure(step))
 
             def validate(value: JsonValue) -> JsonObject:
                 if not isinstance(value, dict):
@@ -817,9 +835,14 @@ class _Run:
                 self.plan.replans += 1
                 self._checkpoint("plan.replan_started", step, replans=self.plan.replans)
             try:
-                decision = request_replan(
-                    self._provider(TaskType.REPLAN), self.plan, step, self.registry, self.config.max_steps
-                )
+                recorded = self._latest(step, "tool.returned", role="primary")
+                result = self.logs.find(self.plan.id, step.id, str(recorded["invocation_id"])) if recorded and "invocation_id" in recorded else None
+                repair = implementation_repair(self.plan, step, result) if result is not None else None
+                if repair is not None:
+                    patch = ReplanPatch(ReplanAction.INSERT, [repair], "Repair the generated implementation using the actual test failure")
+                    decision = apply_patch(self.plan, step.id, patch, self.registry, None)
+                else:
+                    decision = request_replan(self._provider(TaskType.REPLAN), self.plan, step, self.registry, self.config.max_steps)
             except LLMError as exc:
                 self._checkpoint("plan.replan_failed", step, error=self._bounded_error(str(exc)))
                 raise

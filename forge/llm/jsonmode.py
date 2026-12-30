@@ -125,21 +125,24 @@ def complete_validated_json(
     validator: Callable[[JsonValue], T],
     *,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    attempts: int = MAX_JSON_ATTEMPTS,
 ) -> T:
-    """Give syntax and schema errors one shared three-attempt completion budget."""
+    """Give syntax and schema errors one shared, bounded completion budget."""
+    if not 1 <= attempts <= MAX_JSON_ATTEMPTS:
+        raise ValueError("Invalid JSON completion attempt limit")
     system_prompt = system + "\nReturn only one valid JSON document, with no Markdown or prose."
     current = user
     last_error: JSONModeError | ResponseValidationError | None = None
-    for attempt in range(MAX_JSON_ATTEMPTS):
+    for attempt in range(attempts):
         response = provider.complete(system_prompt, current, json_mode=True, max_tokens=max_tokens)
         try:
             return validator(parse_json(response))
         except (JSONModeError, ResponseValidationError) as exc:
             last_error = exc
-            if attempt + 1 < MAX_JSON_ATTEMPTS:
-                current = _feedback_prompt(user, str(response), str(exc), final=attempt == MAX_JSON_ATTEMPTS - 2)
+            if attempt + 1 < attempts:
+                current = _feedback_prompt(user, str(response), str(exc), final=attempt == attempts - 2)
     raise JSONModeError(
-        f"Model output failed validation after {MAX_JSON_ATTEMPTS} attempts: {last_error}"
+        f"Model output failed validation after {attempts} attempts: {last_error}"
     ) from last_error
 
 

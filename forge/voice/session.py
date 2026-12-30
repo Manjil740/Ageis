@@ -103,7 +103,7 @@ def run_voice_session(
 ) -> int:
     language = conversation_code(service.config.conversation_language, fallback=service.config.interface_language)
     with ExitStack() as stack:
-        client = stack.enter_context(OverlayClient(reduce_motion=reduce_motion)) if overlay else None
+        client = stack.enter_context(OverlayClient(reduce_motion=reduce_motion, theme=service.config.interface_theme)) if overlay else None
 
         def publish(update: VoiceUpdate) -> None:
             if client is not None:
@@ -139,16 +139,16 @@ def run_voice_session(
             voice.prewarm()
 
         if wake_word:
-            from forge.voice.wake import WAKE_PHRASE
-
-            print(f'Wake-word mode is active. Say "{WAKE_PHRASE}", then wait for the prompt. Ctrl+C quits.')
+            print(f'Wake-word mode is active. Say "{service.config.voice_wake_phrase}" or speak the phrase followed by a request. Ctrl+C quits.')
         else:
             print(tr(language, "Forge is ready. The microphone only records after you press Enter."))
         while True:
             publish(VoiceUpdate(VoiceState.IDLE))
             try:
+                goal = ""
                 if wake_word:
-                    voice.wait_for_wake_word()
+                    activation = voice.wait_for_wake_word()
+                    goal = activation or ""
                     print("Wake phrase detected. Speak your goal now.", flush=True)
                 else:
                     try:
@@ -160,14 +160,15 @@ def run_voice_session(
                     if action:
                         print(tr(language, "Press Enter without typing to start recording."))
                         continue
-                audio = voice.record()
-                if audio is None:
-                    print(tr(language, "No speech detected. Try again."))
-                    if once:
-                        return 1
-                    continue
-                goal = voice.transcribe(audio)
-                del audio
+                if not goal:
+                    audio = voice.record()
+                    if audio is None:
+                        print(tr(language, "No speech detected. Try again."))
+                        if once:
+                            return 1
+                        continue
+                    goal = voice.transcribe(audio)
+                    del audio
                 voice.release_recognition()
                 if not goal:
                     issue = getattr(voice, "last_recognition", {}).get("issue")
@@ -245,10 +246,6 @@ def run_voice_session(
                     plan_only=plan_only, publish=publish,
                 )
                 voice.speak(spoken_summary(plan, language))
-                if plan.status is PlanStatus.DONE and service.config.desktop_close_owned_apps:
-                    result = assistant.close_work_apps()
-                    if assistant.desktop is not None:
-                        print(result, flush=True)
                 if once or plan.status is not PlanStatus.DONE and plan.status is not PlanStatus.READY:
                     return _status_code(plan)
             except VoiceError as exc:

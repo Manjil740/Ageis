@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.util import find_spec
 import os
+import shutil
 from pathlib import Path
 import tempfile
 
@@ -80,6 +81,50 @@ class VoiceModels:
         if language == "ne" or engine == "piper":
             return self.piper_ready(language) and (language != "ne" or engine != "kokoro")
         return self.kokoro_ready() or (engine == "auto" and self.piper_ready(language))
+
+
+def reuse_voice_assets(config: Config, source_data: Path, *, include_piper: bool = False) -> int:
+    """Reuse only selected speech-model files from an existing local data store."""
+    source = VoiceModels.from_config(replace(config, data_dir=source_data))
+    target = VoiceModels.from_config(config)
+    source_root = source_data / "voice"
+    if source_root.resolve() == config.voice_dir.resolve():
+        return 0
+    pairs: list[tuple[Path, Path]] = []
+    if source.whisper_ready() and not target.whisper_ready():
+        names = {*_WHISPER_FILES, "preprocessor_config.json", "vocabulary.txt", "vocabulary.json"}
+        pairs.extend((source.whisper / name, target.whisper / name) for name in sorted(names))
+    if config.voice_tts_engine != "piper" and source.kokoro_ready():
+        pairs.extend(((source.kokoro, target.kokoro), (source.voices, target.voices)))
+    if (include_piper or config.voice_tts_engine == "piper") and source.piper_ready():
+        pairs.extend(((source.piper, target.piper),
+                      (source.piper.with_suffix(".onnx.json"), target.piper.with_suffix(".onnx.json"))))
+    if config.voice_wake_phrase.casefold() == "hey jarvis" and source.wake_onnx_ready():
+        pairs.extend((source.wake / name, target.wake / name) for name in WAKE_FILES)
+    count = 0
+    for origin, destination in pairs:
+        if (not origin.is_file() or origin.is_symlink() or not origin.resolve().is_relative_to(source_root.resolve())
+                or origin.stat().st_size <= 0):
+            continue
+        if destination.is_symlink() or any(parent.is_symlink() for parent in destination.parents if parent.is_relative_to(config.voice_dir)):
+            raise VoiceError("Refusing to copy a model into a linked speech-asset directory")
+        if destination.is_file() and destination.stat().st_size > 0:
+            continue
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary: Path | None = None
+        try:
+            with origin.open("rb") as incoming, tempfile.NamedTemporaryFile("wb", dir=destination.parent, delete=False) as outgoing:
+                temporary = Path(outgoing.name)
+                shutil.copyfileobj(incoming, outgoing, length=1024 * 1024)
+                outgoing.flush()
+                os.fsync(outgoing.fileno())
+            os.replace(temporary, destination)
+            temporary = None
+            count += 1
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    return count
 
 
 def _download(url: str, destination: Path) -> None:

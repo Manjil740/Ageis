@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
+import time
 
 from forge.errors import LLMHTTPError, LLMResponseError
 from forge.llm.base import DEFAULT_MAX_TOKENS, HTTPPost, direct_post, request_json, validate_completion_request
 from forge.storage import JsonObject
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +23,9 @@ class OllamaProvider:
     threads: int = 0
     keep_alive_seconds: int | None = None
     response_schema: JsonObject | None = None
+    temperature: float | None = None
+    reject_truncated: bool = False
+    stop: tuple[str, ...] = ()
 
     def complete(
         self,
@@ -33,6 +40,10 @@ class OllamaProvider:
             options["num_ctx"] = self.context_tokens
         if self.threads > 0:
             options["num_thread"] = self.threads
+        if self.temperature is not None:
+            options["temperature"] = self.temperature
+        if self.stop:
+            options["stop"] = list(self.stop)
         payload: JsonObject = {
             "model": self.model,
             "messages": [
@@ -46,6 +57,7 @@ class OllamaProvider:
             payload["format"] = self.response_schema if self.response_schema is not None else "json"
         if self.keep_alive_seconds is not None:
             payload["keep_alive"] = self.keep_alive_seconds
+        started = time.monotonic()
         try:
             response = request_json(
                 self.post,
@@ -71,4 +83,16 @@ class OllamaProvider:
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
             raise LLMResponseError("Ollama response is missing message.content text")
+        _logger.debug("Ollama %s completed in %.2fs, input tokens=%s, output tokens=%s, stop=%s",
+                      self.model, time.monotonic() - started, response.get("prompt_eval_count"),
+                      response.get("eval_count"), response.get("done_reason"))
+        if self.reject_truncated and response.get("done_reason") == "length":
+            raise LLMResponseError("Ollama reached the output token limit before completing the response")
         return content
+
+
+def is_compact_ollama(provider: object) -> bool:
+    if not isinstance(provider, OllamaProvider):
+        return False
+    model = provider.model.casefold()
+    return any(marker in model for marker in (":0.5b", ":1.5b", ":1b", ":3b"))

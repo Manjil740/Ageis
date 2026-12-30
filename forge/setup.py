@@ -127,16 +127,30 @@ def required_ollama_models(config: Config) -> tuple[str, ...]:
 
 
 def pull_models(config: Config) -> None:
-    executable = shutil.which("ollama")
+    from forge.doctor import _model_check, _ollama_models, fetch_json
+    from forge.install_manager import ollama_executable
+
+    connection, available = _ollama_models(config.embedding_url, fetch_json, 4)
+    if available is None:
+        raise ConfigError(connection.detail)
+    missing = [model for model in required_ollama_models(config)
+               if not _model_check("Model", model, available, ollama=True).ok]
+    if not missing:
+        print("All selected Ollama models are already available locally.", flush=True)
+        return
+    executable = ollama_executable()
     if executable is None:
         raise ConfigError("Ollama is not installed. Install it from https://ollama.com/download first.")
-    for model in required_ollama_models(config):
+    environment = os.environ.copy()
+    environment["OLLAMA_HOST"] = config.embedding_url
+    for model in missing:
         try:
-            completed = subprocess.run([executable, "pull", model], check=False)
+            completed = subprocess.run([executable, "pull", model], check=False, env=environment,
+                                       creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         except OSError as exc:
             raise ConfigError(f"Cannot run ollama pull {model}: {exc}") from exc
         if completed.returncode:
-            raise ConfigError(f"ollama pull {model} failed. Start Ollama with ollama serve and retry.")
+            raise ConfigError(f"ollama pull {model} failed. Check the configured Ollama server and retry.")
 
 
 def run_setup(
@@ -167,9 +181,14 @@ def run_setup(
 
         prepare_voice_models(config, voice_languages)
     if wake_models:
-        from forge.voice.models import prepare_wake_models
-
-        prepare_wake_models(config)
+        from forge.voice.models import VoiceModels, prepare_voice_models, prepare_wake_models
+        from forge.voice.wake import LEGACY_WAKE_PHRASE
+        if config.voice_wake_phrase.casefold() == LEGACY_WAKE_PHRASE.casefold():
+            prepare_wake_models(config)
+        else:
+            if not VoiceModels.from_config(config).whisper_ready():
+                prepare_voice_models(config)
+            print(f'Wake phrase "{config.voice_wake_phrase}" uses the prepared local speech model.')
     if piper_models:
         from forge.voice.models import prepare_piper_models
 
@@ -181,6 +200,6 @@ def run_setup(
     print("\nOptional natural offline voice and desktop overlay:")
     print('  python -m pip install -e ".[voice,desktop]"')
     print("  forge setup --voice-models")
-    print("  forge voice")
+    print("  forge background")
     print("\nOnce the models are downloaded, check the installation with forge doctor.")
     return 0

@@ -90,6 +90,16 @@ class VectorStore:
     def all(self) -> dict[str, VectorRecord]:
         return self._parse(ensure_json(self.path, []))
 
+    def forget(self, key: str) -> None:
+        ensure_json(self.path, [])
+
+        def remove(raw: JsonValue) -> JsonValue:
+            records = self._parse(raw)
+            records.pop(key, None)
+            return [record.to_dict() for record in records.values()]
+
+        update_json(self.path, remove)
+
     def upsert(self, records: list[VectorRecord]) -> None:
         if not records:
             return

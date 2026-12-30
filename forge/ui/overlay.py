@@ -14,25 +14,17 @@ from forge.i18n import tr
 
 try:
     from PySide6.QtCore import QEasingCurve, QElapsedTimer, QObject, QPoint, QPropertyAnimation, QRectF, Qt, QTimer, Signal, Slot
-    from PySide6.QtGui import QColor, QCursor, QFont, QFontDatabase, QPainter
+    from PySide6.QtGui import QColor, QCursor, QFont, QFontDatabase, QPainter, QPalette
     from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QStyle, QVBoxLayout, QWidget
 except ImportError as exc:
     raise VoiceError('Install the desktop extra with python -m pip install -e ".[desktop]"') from exc
 
 
-_SURFACE = "#171725"
-_SUBTITLE_SURFACE = "#202032"
-_BORDER = "#3A3A51"
-_TEXT = "#F5F4FC"
-_ACCENTS = {
-    VoiceState.IDLE: "#9699AD",
-    VoiceState.LISTENING: "#67E8F9",
-    VoiceState.TRANSCRIBING: "#A5B4FC",
-    VoiceState.REVIEWING: "#A5B4FC",
-    VoiceState.THINKING: "#C4B5FD",
-    VoiceState.SPEAKING: "#C4B5FD",
-    VoiceState.ERROR: "#FDA4AF",
-}
+def _colors(theme: str) -> tuple[str, str, str, str]:
+    dark = theme == "dark" or theme == "system" and QApplication.palette().color(QPalette.ColorRole.Window).lightness() < 128
+    return ("#191919", "#232323", "#434343", "#f5f5f5") if dark else ("#ffffff", "#f7f7f7", "#d7d7d7", "#1b1b1b")
+
+
 _LABELS = {
     VoiceState.IDLE: "Ready",
     VoiceState.LISTENING: "Listening",
@@ -47,8 +39,9 @@ _LABELS = {
 class Waveform(QWidget):
     """Paint five rounded bars; animate only while a voice operation is active."""
 
-    def __init__(self, parent: QWidget | None = None, *, reduce_motion: bool = False) -> None:
+    def __init__(self, parent: QWidget | None = None, *, reduce_motion: bool = False, color: str = "#1b1b1b") -> None:
         super().__init__(parent)
+        self._color = color
         self.setFixedSize(42, 28)
         self.setAccessibleName("Voice activity")
         self._state = VoiceState.IDLE
@@ -89,7 +82,7 @@ class Waveform(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        color = QColor(_ACCENTS[self._state])
+        color = QColor(self._color)
         seconds = self._clock.elapsed() / 1000 if self._clock.isValid() else 0.0
         center = self.height() / 2
         for index in range(5):
@@ -110,8 +103,9 @@ class Waveform(QWidget):
 
 
 class VoiceOverlay(QWidget):
-    def __init__(self, *, reduce_motion: bool = False) -> None:
+    def __init__(self, *, reduce_motion: bool = False, theme: str = "system") -> None:
         super().__init__()
+        surface, subtitle_surface, border, foreground = _colors(theme)
         flags = (
             Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.WindowTransparentForInput
@@ -136,17 +130,17 @@ class VoiceOverlay(QWidget):
         self.pill = QFrame(self)
         self.pill.setObjectName("voicePill")
         self.pill.setStyleSheet(
-            f"QFrame#voicePill {{ background: {_SURFACE}; border: 1px solid {_BORDER}; border-radius: 25px; }}"
+            f"QFrame#voicePill {{ background: {surface}; border: 1px solid {border}; border-radius: 25px; }}"
         )
         self.pill.setFixedHeight(50)
         self.pill.setMinimumWidth(174)
         pill_layout = QHBoxLayout(self.pill)
         pill_layout.setContentsMargins(15, 9, 16, 9)
         pill_layout.setSpacing(10)
-        self.wave = Waveform(self.pill, reduce_motion=reduce_motion)
+        self.wave = Waveform(self.pill, reduce_motion=reduce_motion, color=foreground)
         self.status_label = QLabel("Ready", self.pill)
         self.status_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.status_label.setStyleSheet(f"color: {_TEXT}; background: transparent;")
+        self.status_label.setStyleSheet(f"color: {foreground}; background: transparent;")
         font = QFont(QApplication.font())
         if "Inter" in QFontDatabase.families():
             font.setFamily("Inter")
@@ -160,7 +154,7 @@ class VoiceOverlay(QWidget):
         self.subtitle_frame = QFrame(self)
         self.subtitle_frame.setObjectName("subtitleBubble")
         self.subtitle_frame.setStyleSheet(
-            f"QFrame#subtitleBubble {{ background: {_SUBTITLE_SURFACE}; border: 1px solid {_BORDER}; border-radius: 20px; }}"
+            f"QFrame#subtitleBubble {{ background: {subtitle_surface}; border: 1px solid {border}; border-radius: 20px; }}"
         )
         subtitle_layout = QVBoxLayout(self.subtitle_frame)
         subtitle_layout.setContentsMargins(20, 12, 20, 12)
@@ -172,7 +166,7 @@ class VoiceOverlay(QWidget):
         subtitle_font.setWeight(QFont.Weight.Normal)
         subtitle_font.setPointSizeF(max(11.5, font.pointSizeF()))
         self.subtitle_label.setFont(subtitle_font)
-        self.subtitle_label.setStyleSheet(f"color: {_TEXT}; background: transparent;")
+        self.subtitle_label.setStyleSheet(f"color: {foreground}; background: transparent;")
         subtitle_layout.addWidget(self.subtitle_label)
         root.addWidget(self.subtitle_frame, alignment=Qt.AlignmentFlag.AlignHCenter)
         self.subtitle_frame.hide()
@@ -269,14 +263,14 @@ def _read_updates(bridge: _Bridge) -> None:
         bridge.finished.emit()
 
 
-def run_overlay(*, demo: bool = False, reduce_motion: bool = False) -> int:
+def run_overlay(*, demo: bool = False, reduce_motion: bool = False, theme: str = "system") -> int:
     from forge.ui.native import prepare_desktop_runtime
 
     prepare_desktop_runtime()
     app = QApplication.instance() or QApplication([sys.argv[0]])
     app.setQuitOnLastWindowClosed(False)
     motion_setting = app.style().styleHint(QStyle.StyleHint.SH_Widget_Animation_Duration)
-    window = VoiceOverlay(reduce_motion=reduce_motion or motion_setting == 0)
+    window = VoiceOverlay(reduce_motion=reduce_motion or motion_setting == 0, theme=theme)
     bridge = _Bridge()
     bridge.update.connect(window.apply, Qt.ConnectionType.QueuedConnection)
     bridge.finished.connect(app.quit, Qt.ConnectionType.QueuedConnection)
@@ -300,9 +294,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog="forge overlay")
     parser.add_argument("--demo", action="store_true")
     parser.add_argument("--reduce-motion", action="store_true")
+    parser.add_argument("--theme", choices=["system", "light", "dark"], default="system")
     arguments = parser.parse_args()
     try:
-        raise SystemExit(run_overlay(demo=arguments.demo, reduce_motion=arguments.reduce_motion))
+        raise SystemExit(run_overlay(demo=arguments.demo, reduce_motion=arguments.reduce_motion, theme=arguments.theme))
     except VoiceError as exc:
         print(f"Forge overlay: {exc}", file=sys.stderr)
         raise SystemExit(1)

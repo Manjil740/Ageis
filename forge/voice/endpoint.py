@@ -47,6 +47,7 @@ def capture_speech(
     end_ms: int,
     max_seconds: int,
     on_frame: Callable[[Audio], None],
+    wait_indefinitely: bool = False,
 ) -> Audio | None:
     """Keep short pre-roll and trailing padding, waiting for actual speech."""
     frame_ms = FRAME_SAMPLES * 1000 / RATE
@@ -60,7 +61,7 @@ def capture_speech(
     quiet = 0
     recorded: list[Audio] = []
     for index, frame in enumerate(frames):
-        if index >= max_frames:
+        if recorded and len(recorded) >= max_frames:
             break
         samples = np.asarray(frame, dtype=np.float32).flatten()
         if samples.size != FRAME_SAMPLES:
@@ -73,7 +74,7 @@ def capture_speech(
             active = active + 1 if probability >= 0.5 else 0
             if active >= 2:
                 recorded.extend(pre)
-            elif index >= start_frames:
+            elif not wait_indefinitely and index >= min(start_frames, max_frames):
                 break
             continue
         recorded.append(samples)

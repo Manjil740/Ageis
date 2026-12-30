@@ -30,11 +30,12 @@ def test_research_requires_consent_then_checks_and_saves_evidence(tmp_path: Path
                             opener=opened.append)
     result = researcher.research("Do oranges contain vitamin C?", transparent=True)
     assert len(result.claims) == 1 and "Oranges contain vitamin C." in result.answer
-    assert [request.tool for request in requests] == ["research_search", "research_sources"]
-    assert len(opened) == 4 and "#:~:text=" in opened[1] and "#:~:text=" in opened[2]
+    assert [request.tool for request in requests] == ["research_search", "research_sources", "research_summary"]
+    assert len(opened) == 6 and opened[1:3] == urls and "#:~:text=" in opened[3] and "#:~:text=" in opened[4]
     assert "<mark>" in result.report.read_text()
+    assert (result.report.parent / result.report.stem / "summery.txt").is_file()
     saved = next(iter(service.memory.facts.all().values()))
-    assert len(saved.value["sources"]) == 2 and events[0][0] == "Memory updated"
+    assert len(saved.value["sources"]) == 2 and any(title == "Memory updated" for title, _ in events)
     assistant = Assistant(service, graphical=False, consent=lambda _: False)
     recalled = assistant.route("Do oranges contain vitamin C?")
     assert "Oranges contain vitamin C." in recalled and all(url in recalled for url in urls)
@@ -83,8 +84,9 @@ def test_supplied_pages_have_separate_consent_and_corroborate_date(tmp_path: Pat
                             fetch=lambda context, args: ToolResult.success({"text": pages[args["url"]]}))
     result = researcher.research("When was Example 3.0 released?", source_urls=urls)
     assert result.claims[0].text == "Example 3.0 was released on December 3, 2008."
-    assert approvals == ["research_sources"] and notices == ["Memory updated"]
+    assert approvals == ["research_sources", "research_summary"] and "Memory updated" in notices
     assert "<mark>" in result.report.read_text()
+    assert (result.report.parent / result.report.stem / "summery.txt").is_file()
     assert researcher.research("test", source_urls=["http://127.0.0.1/private"]).visited == ()
 
 

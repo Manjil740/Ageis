@@ -4,7 +4,7 @@ Forge uses Ollama locally and keeps the voice and desktop libraries optional. In
 
 ## 1. Install Forge
 
-For a guided installation, use `python3 install.py` on Linux or `py -3 install.py` on Windows. Keep the default starter profile or customize the location, models, voice, audio devices, features and privacy preferences. The wizard reuses installed Ollama assets and directs you to the official Ollama installer when required. The following steps describe a manual installation for development.
+For a guided installation, use `python3 install.py` on Linux or `py -3 install.py` on Windows. Keep the default starter profile or customize the location, models, voice, audio devices, features and privacy preferences. The default wake phrase is **Forge** and the installer enables desktop background startup. Use the tray icon to open Settings, type a request, mute or unmute the microphone, or quit. The wizard reuses installed Ollama assets and directs you to the official Ollama installer when required. The following steps describe a manual installation for development.
 
 ### Windows (PowerShell)
 
@@ -103,7 +103,7 @@ forge overlay
 Start push-to-talk voice mode.
 
 ~~~bash
-forge voice
+forge voice --no-wake-word
 ~~~
 
 Press Enter to open the microphone. Forge stops recording after speech and silence, shows the recognized goal, and asks you to confirm the transcript before planning. It displays the current voice state and speaks a short outcome. The subtitles follow the spoken sentence chunks. The microphone stays closed between utterances.
@@ -137,19 +137,29 @@ Voice defaults can be changed in `.env`.
 | `FORGE_VOICE_MAX_SECONDS` | `30` | Maximum recording duration |
 | `FORGE_REDUCE_MOTION` | `false` | Disables continuous overlay animation |
 | `FORGE_VOICE_TTS_ENGINE` | `auto` | Prefer Kokoro or use an installed Piper English voice |
-| `FORGE_VOICE_WAKE_WORD` | `false` | Opt into local wake-word standby |
-| `FORGE_VOICE_WAKE_THRESHOLD` | `60` | Detection threshold as a percentage |
+| `FORGE_VOICE_WAKE_WORD` | `true` | Local wake listening |
+| `FORGE_VOICE_WAKE_PHRASE` | `Forge` | Custom English wake phrase |
+| `FORGE_VOICE_MICROPHONE_MUTED` | `false` | Start with microphone muted |
+| `FORGE_INTERFACE_THEME` | `system` | System, light or dark appearance |
+| `FORGE_VOICE_WAKE_THRESHOLD` | `60` | Threshold for the optional legacy dedicated detector |
 
-For wake-phrase detection and the offline Piper fallback, install the optional extras and assets.
+Forge's default customizable wake phrase uses the already prepared local Whisper model.
 
 ~~~bash
-python -m pip install -e ".[wake,piper]"
-forge setup --wake-models --piper-models
-forge doctor --wake --piper
-forge voice --wake-word
+forge doctor --voice --wake
+forge background
 ~~~
 
-Say “Hey Jarvis,” wait for Forge to indicate that it detected the phrase, then speak the goal. Voice confirmation still applies. Press Ctrl+C to exit listening mode or use `forge voice --no-wake-word` to select push-to-talk. Standby audio is processed locally without saving it. Linux Python 3.12+ uses bundled openWakeWord models via [pyopen-wakeword](https://github.com/rhasspy/pyopen-wakeword), which supports glibc 2.35+ on Linux. Other supported installations use the official openWakeWord ONNX model. To try Piper specifically, run `forge voice --tts-engine piper --say "Forge is ready."`.
+Say “Forge” followed by your request or wait for the listening bubble. Review the transcription before authorizing the action. The tray microphone control pauses wake listening, and `forge voice --no-wake-word` enables push-to-talk for terminal sessions. Standby audio is processed locally without saving it.
+
+To prepare the optional Piper fallback voice:
+
+~~~bash
+python -m pip install -e ".[piper]"
+forge setup --piper-models
+forge doctor --piper
+forge voice --tts-engine piper --say "Forge is ready."
+~~~
 
 ### Microphone quality and application cleanup
 
@@ -157,7 +167,7 @@ English is the supported release language. Nepali, Mandarin, Hindi, Spanish, Fre
 
 Use `forge doctor --voice-benchmark` to measure cold and warm local speech performance with synthetic speech, without recording your microphone.
 
-Forge closes newly opened work windows when an interactive session finishes or a project completes. Say `Done` to request this cleanup at any time. The `FORGE_DESKTOP_CLOSE_OWNED_APPS` setting defaults to `true` and can be changed in Desktop and research settings. Existing application windows are preserved, and normal closure lets the application show a save prompt.
+Forge leaves apps open on completion or exit. Say `Close work apps` or specify an application, such as `Close Calculator`, to request normal closure. Open Settings to customize the local model, voice, learned facts, appearance, and startup behavior.
 
 ## 4. Plan and execution commands
 

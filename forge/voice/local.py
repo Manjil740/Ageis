@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
 import importlib
 import logging
 import os
@@ -61,6 +62,16 @@ def resample_audio(samples: Audio, source_rate: int, target_rate: int) -> Audio:
         samples = np.convolve(np.pad(samples, radius, mode="edge"), kernel, mode="valid").astype(np.float32)
     positions = np.arange(int(round(len(samples) * target_rate / source_rate))) * (source_rate / target_rate)
     return np.interp(positions, np.arange(len(samples)), samples).astype(np.float32)
+
+
+def repeated_utterance(text: str) -> str | None:
+    """Collapse only exact immediately repeated phrases of at least two words."""
+    words = text.split()
+    normalized = [word.strip(".,!?;:").casefold() for word in words]
+    for size in range(2, len(words) // 2 + 1):
+        if len(words) % size == 0 and normalized == normalized[:size] * (len(words) // size):
+            return " ".join(words[:size]).rstrip(",;")
+    return None
 
 
 def utterances(text: str, *, max_chars: int = 160) -> list[str]:
@@ -231,7 +242,7 @@ class LocalVoice:
                 raise VoiceError(f"Cannot load local Kokoro model: {exc}") from exc
         return self._kokoro
 
-    def record(self) -> Audio | None:
+    def record(self, cancel: Callable[[], bool] | None = None) -> Audio | None:
         self._capture_confirmed = False
         self._offline_environment()
         sound = self._audio_backend()
@@ -248,6 +259,8 @@ class LocalVoice:
 
                 def blocks() -> Iterable[Audio]:
                     for _ in range(max_blocks):
+                        if cancel is not None and cancel():
+                            break
                         block, overflowed = stream.read(frames)
                         if overflowed:
                             raise VoiceError("Microphone audio overflowed. Please retry the recording.")
@@ -258,6 +271,8 @@ class LocalVoice:
                     max_seconds=self.config.voice_max_seconds,
                     on_frame=lambda samples: self.publish(VoiceUpdate(VoiceState.LISTENING, "Speak your goal", audio_level(samples))),
                 )
+                if cancel is not None and cancel():
+                    return None
                 self._capture_confirmed = recording is not None
                 return recording
         except Exception as exc:
@@ -265,8 +280,12 @@ class LocalVoice:
                 raise
             raise VoiceError(f"Cannot record from the microphone: {exc}") from exc
 
-    def wait_for_wake_word(self) -> None:
-        from forge.voice.wake import WAKE_FRAME_SAMPLES, WAKE_PHRASE, WakeDetector
+    def wait_for_wake_word(self, cancel: Callable[[], bool] | None = None) -> str | None:
+        from forge.voice.wake import WAKE_FRAME_SAMPLES, LEGACY_WAKE_PHRASE, WakeDetector
+
+        phrase = self.config.voice_wake_phrase
+        if phrase.casefold() != LEGACY_WAKE_PHRASE.casefold():
+            return self._wait_for_spoken_wake(phrase, cancel)
 
         if self._wake is None:
             self._offline_environment()
@@ -277,11 +296,13 @@ class LocalVoice:
             device = self._device("input")
             rate = self._device_rate(sound, _SAMPLE_RATE, "input", device)
             frames = max(1, round(rate * WAKE_FRAME_SAMPLES / _SAMPLE_RATE))
-            self.publish(VoiceUpdate(VoiceState.LISTENING, f'Say "{WAKE_PHRASE}" to activate'))
+            self.publish(VoiceUpdate(VoiceState.LISTENING, f'Say "{phrase}" to activate'))
             with sound.InputStream(samplerate=rate, channels=1, dtype="float32", blocksize=frames,
                                    **self._device_args(device)) as stream:
                 pending = np.empty(0, dtype=np.int16)
                 while True:
+                    if cancel is not None and cancel():
+                        return None
                     block, overflowed = stream.read(frames)
                     if overflowed:
                         self._wake.reset()
@@ -293,7 +314,103 @@ class LocalVoice:
                     while pending.size >= WAKE_FRAME_SAMPLES:
                         frame, pending = pending[:WAKE_FRAME_SAMPLES], pending[WAKE_FRAME_SAMPLES:]
                         if self._wake.predict(frame):
-                            return
+                            return ""
+        except Exception as exc:
+            if isinstance(exc, VoiceError):
+                raise
+            raise VoiceError(f"Wake-word listening failed: {exc}") from exc
+
+    def _wake_text(self, samples: Audio, phrase: str) -> str | None:
+        from forge.voice.wake import wake_command
+
+        self.last_recognition = {"engine": "wake-whisper", "language": "en"}
+        if microphone_overloaded(samples):
+            self.last_recognition["issue"] = "clipping"
+            return None
+        if samples.size < _SAMPLE_RATE // 5:
+            return None
+        model = self._stt()
+
+        def decode(hints: str | None) -> tuple[str, bool]:
+            segments, _ = model.transcribe(samples, language="en", beam_size=min(3, self.config.voice_beam_size), temperature=0.0,
+                vad_filter=False, condition_on_previous_text=False, max_new_tokens=48, hotwords=hints)
+            rows = list(segments)
+            if not rows or any(row.avg_logprob < -1.6 or row.compression_ratio > 2.4 or row.no_speech_prob > .8 for row in rows):
+                return "", False
+            text = " ".join(row.text.strip() for row in rows if row.text.strip())
+            return text, all(row.avg_logprob >= -1.2 for row in rows)
+
+        text, reliable = decode(None)
+        command = wake_command(text, phrase)
+        if command is not None and reliable:
+            return repeated_utterance(command) or command
+        # A plausible unprompted utterance may justify one additional decode.
+        # The second must contain the exact configured phrase with a reliable score.
+        words = re.findall(r"[a-z]+", text.casefold())
+        target = re.findall(r"[a-z]+", phrase.casefold())
+        greeting = words[0] if words and target and target[0] != "hey" and words[0] in {"hey", "hay", "ay", "pay"} else None
+        if greeting:
+            words = words[1:]
+        if not target or len(words) < len(target):
+            return None
+        # An explicit longer word such as "forged" or "forget" is not
+        # uncertain wake speech. Avoid biasing these into an activation.
+        if any(word != expected and word.startswith(expected) for word, expected in zip(words, target)):
+            return None
+        similarity = SequenceMatcher(None, " ".join(words[:len(target)]), " ".join(target)).ratio()
+        short_activation = len(words) == len(target) and samples.size <= _SAMPLE_RATE * 2.5
+        if similarity < (.60 if short_activation else .72):
+            return None
+        hints = ", ".join(filter(None, (phrase, self.hotwords)))[:220]
+        retry, reliable = decode(hints)
+        if not reliable:
+            return None
+        command = wake_command(retry, phrase)
+        if command is not None:
+            return repeated_utterance(command) or command
+        # On some accents a preceding "hey" is decoded as "pay" or "hay".
+        # Recover only a confirmed wake phrase followed by an explicit request,
+        # and only when the unprompted decode had the same greeting ambiguity.
+        if greeting in {"hay", "ay", "pay"}:
+            alternate = re.match(r"^\s*(?:hay|ay|pay)[\s,]+(.+)$", retry, re.I)
+            command = wake_command(alternate[1], phrase) if alternate else None
+            if command and re.match(r"^(?:open|launch|start|close|create|build|research|search|what|how|show|tell|calculate)\b", command, re.I):
+                return repeated_utterance(command) or command
+        return None
+
+    def _wait_for_spoken_wake(self, phrase: str, cancel: Callable[[], bool] | None) -> str | None:
+        """Use local speech gating for customizable English wake phrases."""
+        self._offline_environment()
+        sound = self._audio_backend()
+        try:
+            device = self._device("input")
+            rate = self._device_rate(sound, _SAMPLE_RATE, "input", device)
+            frames = max(1, round(rate * FRAME_SAMPLES / _SAMPLE_RATE))
+            self.publish(VoiceUpdate(VoiceState.IDLE, f'Say "{phrase}" to activate'))
+            overloaded = False
+            while cancel is None or not cancel():
+                detector = StreamingVad()
+                with sound.InputStream(samplerate=rate, channels=1, dtype="float32", blocksize=frames,
+                                       **self._device_args(device)) as stream:
+                    def blocks() -> Iterable[Audio]:
+                        while cancel is None or not cancel():
+                            block, overflowed = stream.read(frames)
+                            if overflowed:
+                                raise VoiceError("Microphone audio overflowed. Retry after checking your input device.")
+                            yield resample_audio(np.asarray(block, dtype=np.float32).reshape(-1), rate, _SAMPLE_RATE)
+                    recording = capture_speech(blocks(), detector, end_ms=420, max_seconds=7, on_frame=lambda _: None, wait_indefinitely=True)
+                if cancel is not None and cancel():
+                    return None
+                if recording is not None:
+                    command = self._wake_text(recording, phrase)
+                    del recording
+                    clipping = self.last_recognition.get("issue") == "clipping"
+                    if clipping != overloaded:
+                        overloaded = clipping
+                        self.publish(VoiceUpdate(VoiceState.IDLE, MICROPHONE_OVERLOAD if clipping else f'Say "{phrase}" to activate'))
+                    if command is not None and (cancel is None or not cancel()):
+                        return command
+            return None
         except Exception as exc:
             if isinstance(exc, VoiceError):
                 raise
@@ -344,7 +461,7 @@ class LocalVoice:
                 segments, info = model.transcribe(
                     samples, beam_size=beam, temperature=0.0, max_new_tokens=96,
                     language=recognition_code(self.config),
-                    hotwords=hints, vad_filter=True, condition_on_previous_text=False,
+                    hotwords=hints, vad_filter=not confirmed_capture, condition_on_previous_text=False,
                     vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 200},
                 )
                 rows = list(segments)
@@ -357,12 +474,41 @@ class LocalVoice:
                     return ""
                 return " ".join(row.text.strip() for row in rows if row.text.strip()).strip()
 
-            text = decode(self.config.voice_beam_size, self.hotwords, False)
-            # Retry at most once on short VAD-confirmed speech. A different hint
-            # strategy can recover from a strongly biased or uncertain first decode.
-            if nepali_primary is None and not text and .35 <= self.last_recognition["speech_seconds"] <= 8 and samples.size <= _SAMPLE_RATE * 10:
+            hints = self.hotwords
+            if recognition_code(self.config) == "en" and hints:
+                names = [re.sub(r"^(?:open|launch|start)\s+", "", item.strip(), flags=re.I)
+                         for item in hints.split(",")]
+                unique_names: list[str] = []
+                seen: set[str] = set()
+                for name in names:
+                    key = name.casefold()
+                    if not name or key in seen or key in {"open", "launch", "start"}:
+                        continue
+                    if len(", ".join([*unique_names, name])) <= 180:
+                        unique_names.append(name)
+                        seen.add(key)
+                hints = ", ".join(unique_names) or None
+            text = decode(self.config.voice_beam_size, hints, False)
+            first = dict(self.last_recognition)
+
+            def confidence(result):
+                scores = [row["avg_logprob"] for row in result["segments"]]
+                return sum(scores) / len(scores) if scores else -100.0
+
+            repeated = repeated_utterance(text)
+            if nepali_primary is None and (not text or confidence(first) < -.8 or repeated) and .35 <= first["speech_seconds"] <= 8 and samples.size <= _SAMPLE_RATE * 10:
                 self.publish(VoiceUpdate(VoiceState.TRANSCRIBING, "Checking unclear speech…"))
-                text = decode(max(3, self.config.voice_beam_size), None if self.hotwords else "खोल्नुहोस्, Open, launch, start", True)
+                retry = decode(max(3, self.config.voice_beam_size), None if hints else ("Open, launch, start" if recognition_code(self.config) == "en" else None), True)
+                second = dict(self.last_recognition)
+                if retry and not repeated_utterance(retry) and (not text or repeated or confidence(second) > confidence(first)):
+                    alternative, text = text, retry
+                else:
+                    alternative = retry
+                    self.last_recognition = first
+                self.last_recognition["retried"] = True
+                if alternative and alternative != text:
+                    self.last_recognition["alternatives"] = [alternative]
+            text = repeated_utterance(text) or text
             if nepali_primary is not None:
                 self.last_recognition.update({"engine": "ratna+whisper", "language": "ne", "retried": True,
                     "alternatives": [text] if nepali_primary and text and nepali_primary != text else []})
@@ -458,24 +604,35 @@ class LocalVoice:
                 raise
             raise VoiceError(f"Local voice synthesis failed: {exc}") from exc
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, cancel: Callable[[], bool] | None = None) -> None:
         sound = self._audio_backend()
         try:
             subtitles = utterances(text)
-            if not subtitles:
+            if not subtitles or cancel is not None and cancel():
                 return
             device = self._device("output")
             self.publish(VoiceUpdate(VoiceState.THINKING, "Preparing voice…"))
             samples, rate = self.synthesize(subtitles[0])
+            if cancel is not None and cancel():
+                return
             output_rate = self._device_rate(sound, rate, "output", device)
             block_size = max(1, output_rate // 20)
             with sound.OutputStream(samplerate=output_rate, channels=1, dtype="float32",
                                     **self._device_args(device)) as stream, ThreadPoolExecutor(max_workers=1) as pool:
                 for position, subtitle in enumerate(subtitles):
+                    if cancel is not None and cancel():
+                        return
                     future = pool.submit(self.synthesize, subtitles[position + 1]) if position + 1 < len(subtitles) else None
                     samples = resample_audio(samples, rate, output_rate)
                     self.publish(VoiceUpdate(VoiceState.SPEAKING, subtitle))
                     for index in range(0, len(samples), block_size):
+                        if cancel is not None and cancel():
+                            if future is not None:
+                                future.cancel()
+                            abort = getattr(stream, "abort", None)
+                            if abort is not None:
+                                abort()
+                            return
                         block = samples[index:index + block_size]
                         if index // block_size % 2 == 0:
                             self.publish(VoiceUpdate(VoiceState.SPEAKING, subtitle, audio_level(block)))

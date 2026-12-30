@@ -13,10 +13,12 @@ from forge.config import Config
 from forge.errors import DecompositionError, JSONModeError, PlanValidationError, StorageError
 from forge.llm.jsonmode import complete_validated_json
 from forge.llm.router import LLMRouter, TaskType
-from forge.llm.ollama import OllamaProvider
+from forge.llm.ollama import is_compact_ollama
 from forge.languages import LANGUAGES, conversation_code
 from forge.memory.search import Memory
 from forge.planner.prompts import decomposition_prompt, snapshot_workspace
+from forge.planner.project import is_new_python_project, plan_python_project
+from forge.planner.flask_resource import plan_flask_resource, supports_flask_resource
 from forge.planner.schema import PLAN_FIELDS, PLAN_VERSION, Plan, PlanContext, PlanStatus, StepKind, new_plan_id, validate_plan
 from forge.planner.store import PlanStore
 from forge.shield.classifier import classify
@@ -148,10 +150,27 @@ class Decomposer:
             _logger.warning("Continuing without persistent memory: %s", exc)
         snapshot = snapshot_workspace(context)
         provider = self.router.provider_for(TaskType.DECOMPOSE)
-        compact = isinstance(provider, OllamaProvider) and (
-            any(marker in provider.model.casefold() for marker in (":0.5b", ":1.5b", ":1b"))
-            or (":3b" in provider.model.casefold() and provider.context_tokens is not None and provider.context_tokens <= 4096)
-        )
+        compact = is_compact_ollama(provider)
+        if (compact and is_new_python_project(goal, snapshot) and self.config.max_steps >= 3
+                and all(self.registry.available_for_planning(tool) for tool in ("write_file", "python_syntax_check", "run_tests"))):
+            started = time.monotonic()
+            try:
+                if supports_flask_resource(goal, plan_context):
+                    try:
+                        steps, contract = plan_flask_resource(provider, goal, context, plan_context, self.config.max_steps)
+                        plan = self._draft({"steps": steps}, plan_id=new_plan_id(), goal=goal, context=context, plan_context=plan_context)
+                        plan.log[0].update({"strategy": "flask_resource", "contract": contract,
+                                            "planning_seconds": round(time.monotonic() - started, 3)})
+                        return plan
+                    except (JSONModeError, PlanValidationError) as exc:
+                        _logger.warning("The resource outline was unsuitable; using artifact planning: %s", exc)
+                steps, dependencies = plan_python_project(provider, goal, context, plan_context, self.config.max_steps)
+                plan = self._draft({"steps": steps}, plan_id=new_plan_id(), goal=goal, context=context, plan_context=plan_context)
+                plan.log[0].update({"strategy": "python_artifacts", "dependencies": dependencies,
+                                    "planning_seconds": round(time.monotonic() - started, 3)})
+                return plan
+            except (JSONModeError, PlanValidationError) as exc:
+                _logger.warning("Artifact planning did not return a valid project outline; trying the general planner: %s", exc)
         system, user = decomposition_prompt(
             goal=goal, workspace=context.workspace, context=plan_context,
             snapshot=snapshot, registry=self.registry, max_steps=self.config.max_steps,
@@ -165,7 +184,7 @@ class Decomposer:
             # Whole-tool constrained grammars timed out on compact CPU models.
             # JSON-only decoding plus the normal registry and DAG validator
             # keeps malformed or unsafe plans from being persisted.
-            provider = replace(provider, response_schema=None)
+            provider = replace(provider, response_schema=None, temperature=0.0)
         plan_id = new_plan_id()
 
         def validate(value: JsonValue) -> Plan:

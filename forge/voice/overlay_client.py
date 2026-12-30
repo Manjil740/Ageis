@@ -13,8 +13,9 @@ from forge.voice.state import VoiceUpdate
 
 
 class OverlayClient:
-    def __init__(self, *, reduce_motion: bool = False) -> None:
+    def __init__(self, *, reduce_motion: bool = False, theme: str = "system") -> None:
         self.reduce_motion = reduce_motion
+        self.theme = theme
         self._process: subprocess.Popen[str] | None = None
         self._last: VoiceUpdate | None = None
         self._disabled = False
@@ -22,7 +23,7 @@ class OverlayClient:
     def __enter__(self) -> OverlayClient:
         if importlib.util.find_spec("PySide6") is None:
             raise VoiceError('Install the desktop extra with python -m pip install -e ".[desktop]" or use --no-overlay.')
-        command = [sys.executable, "-m", "forge.ui.overlay"]
+        command = [sys.executable, "-m", "forge.ui.overlay", "--theme", self.theme]
         if self.reduce_motion:
             command.append("--reduce-motion")
         try:
@@ -52,7 +53,7 @@ class OverlayClient:
                 except OSError:
                     pass
             self._disabled = True
-            print("Forge overlay closed. Voice continues in the terminal.", file=sys.stderr)
+            print("Forge overlay closed. Voice continues without the overlay.", file=sys.stderr)
 
     def __exit__(self, *args: object) -> None:
         process = self._process

@@ -2,13 +2,13 @@
 *
 !/.gitignore
 !/README.md
+!/SETUP.md
 !/pyproject.toml
 !/requirements.txt
 !/main.py
 !/forge_launch.py
 !/install.py
 !/uninstall.py
-!/SETUP.md
 # Application and test source code.
 !/forge/
 !/forge/**/

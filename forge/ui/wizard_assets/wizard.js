@@ -14,14 +14,14 @@ function localizeStatic(){
 }
 const options = [
   ["voice","Offline voice","Natural Kokoro speech and Whisper recognition",true],
-  ["desktop","Desktop overlay","Animated listening and speaking subtitles",true],
+  ["desktop","Desktop overlay","Animated subtitles and tray controls; prepares a private X11 library if needed",true],
   ["automation","Visible desktop control","Keyboard, mouse and local screen recognition",true],
-  ["wake","Wake phrase","Listen for the optional wake word",false],
+  ["wake","Wake phrase","Listen locally for your customizable wake phrase",true],
   ["piper","Piper fallback","An additional offline speaking voice",false],
   ["pull_models","Download selected AI models","Reuse local Ollama assets when available",true],
-  ["download_voice","Prepare voice assets","Download the selected speech models",true],
+  ["download_voice","Prepare voice assets","Reuse existing local speech models or download missing assets",true],
   ["shortcut","Application shortcut","Add Forge to your application menu",true],
-  ["startup","Start with system","Launch Forge when you sign in",false]
+  ["startup","Start with system","Launch Forge in the background now and whenever you sign in",true]
 ];
 function node(tag, text, className) {
   const el = document.createElement(tag);
@@ -50,7 +50,8 @@ function makeField(field) {
     for (const choice of field.choices) {
       const localized = ["interface_language","conversation_language","voice_stt_language"].includes(field.key);
       const label = localized ? languageLabels[choice] || (choice==="auto" ? "Automatic detection" : choice==="preferred" ? "Follow conversation language" : choice) : field.key==="voice_nepali_recognizer" ? ({auto:"Automatic detection",ratna:"Ratna (Ampixa Labs)",whisper:"Whisper"}[choice]||choice) : choice;
-      const o=node("option",label);o.value=choice;input.append(o);
+      const voiceLabel=field.key==="voice_name"&&/^[ab][fm]_/.test(choice)?choice.slice(3).replace(/^./,letter=>letter.toUpperCase())+" · "+(choice[0]==="a"?"US":"UK")+" "+(choice[1]==="f"?"female":"male"):label;
+      const o=node("option",voiceLabel);o.value=choice;input.append(o);
     }
   } else input.type = field.type;
   if (field.type === "checkbox") input.checked = field.value;
@@ -67,6 +68,11 @@ function makeField(field) {
     wrapper.append(clear);
   }
   settingsInputs.set(field.key,input);
+  if(field.key==="interface_theme") input.addEventListener("change",()=>{document.documentElement.dataset.theme=input.value;});
+  if(field.key==="voice_name") input.addEventListener("change",()=>{
+    const accent=settingsInputs.get("voice_language");
+    if(accent&&!accent.disabled&&/^[ab][fm]_/.test(input.value)) accent.value=input.value[0]==="b"?"en-gb":"en-us";
+  });
   if(field.key==="interface_language") input.addEventListener("change",()=>switchLocale(input.value));
   if(field.key==="conversation_language") input.addEventListener("change",()=>{
     const recognition=settingsInputs.get("voice_stt_language");if(recognition&&!recognition.disabled)recognition.value="preferred";
@@ -78,6 +84,7 @@ function makeField(field) {
 }
 function render(data, languageOverride) {
   locale=languageOverride||data.fields.find(field=>field.key==="interface_language")?.value||"en";
+  document.documentElement.dataset.theme=data.fields.find(field=>field.key==="interface_theme")?.value||"system";
   localizeStatic();
   $("locale").replaceChildren();for(const [code,label] of Object.entries(languageLabels)){const option=node("option",label);option.value=code;$("locale").append(option);}$("locale").value=locale;
   $("locale").disabled=data.mode!=="uninstall"&&Boolean(data.fields.find(field=>field.key==="interface_language")?.locked);
@@ -96,16 +103,18 @@ function render(data, languageOverride) {
   }
   $("ollama").hidden = data.mode !== "install" || data.hardware.ollama;
   $("options").hidden = data.mode !== "install"; $("removal").hidden = data.mode !== "uninstall";
-  $("inspection").hidden = data.mode !== "uninstall";
+  $("inspection").hidden = data.mode === "settings";
+  $("inspect").textContent=t(data.mode==="install"?"Load existing installation":"Inspect installation");
   $("profiles").hidden = data.mode === "uninstall";
   link("Device","overview");
   if (data.mode === "install") {
     link("Features","options");$("features").replaceChildren();
     for(const [key,title,desc,checked] of options) {
       const label = node("label",undefined,"option"), input = node("input");
-      input.type="checkbox";input.name=key;input.checked=checked;
+      input.type="checkbox";input.name=key;input.checked=data.feature_options?.[key]??checked;input.addEventListener("change",syncFeatureControls);
       const copy=node("span");copy.append(node("strong",title),node("small",desc));label.append(input,copy);$("features").append(label);
     }
+    syncFeatureControls();
   }
   if (data.mode === "uninstall") {
     link("Data retention","removal");
@@ -135,6 +144,8 @@ function render(data, languageOverride) {
         section.append(list);
       }
       if(group==="Voice and audio" && data.mode==="settings") section.append(audioTestControls());
+      if(group==="Models and resources" && data.mode==="settings") section.append(modelControls());
+      if(group==="Privacy and storage" && data.mode==="settings") section.append(memoryControls());
       $("settings").append(section);
     }
     $("profile").replaceChildren();
@@ -146,7 +157,7 @@ function render(data, languageOverride) {
     $("profile").value=current||"custom";
     const recommendation = data.hardware.ram_gb >= 16 ? " For more complex planning this device may also support Balanced." : data.hardware.ram_gb >= 8 ? " This device may also support the 3B profile." : " Starter is the recommended low-memory profile.";
     $("profile-desc").textContent=current?t(data.profiles[current].description)+t(recommendation):t("Configure model selections below.");
-    $("action-hint").textContent=t(data.mode==="install"?"Install into a dedicated user directory.":"Changes apply to new Forge sessions.");
+    $("action-hint").textContent=t(data.mode==="install"?"Install into a dedicated user directory.":"Changes apply when the background assistant is idle.");
   }
 }
 function switchLocale(code){
@@ -157,17 +168,57 @@ function switchLocale(code){
   for(const [key,checked] of Object.entries(previous.options)){const input=$("features").querySelector('[name="'+key+'"]');if(input)input.checked=checked;}
 }
 $("locale").addEventListener("change",()=>switchLocale($("locale").value));
+function modelControls() {
+  const panel=node("div",undefined,"audio-test");
+  const button=node("button","Download selected AI models","secondary");button.type="button";
+  const status=node("p","Prepare your selected local Ollama models before saving.","muted");status.setAttribute("role","status");
+  button.addEventListener("click",async()=>{
+    if(audioBusy||!confirm("Download the selected models from Ollama?"))return;
+    audioBusy=true;button.disabled=true;
+    try {
+      await api("voice-test",{kind:"models",settings:payload().settings});
+      for(;;){const update=await api("voice-test");status.textContent=update.message;if(!update.running)break;await new Promise(resolve=>setTimeout(resolve,500));}
+    }catch(error){status.textContent=error.message;}
+    finally{audioBusy=false;button.disabled=false;}
+  });
+  panel.append(button,status);return panel;
+}
+function memoryControls(){
+  const panel=node("div",undefined,"audio-test");
+  const heading=node("h3","Learned memory"),status=node("p","","muted"),list=node("div",undefined,"memory-list");
+  status.setAttribute("role","status");
+  const key=node("input"),value=node("textarea"),save=node("button","Save fact","secondary");
+  key.placeholder="Memory key";key.setAttribute("aria-label","Memory key");
+  value.placeholder="Value (text or JSON)";value.setAttribute("aria-label","Memory value");
+  save.type="button";
+  async function refresh(){
+    try{
+      const data=await api("memory");list.replaceChildren();
+      status.textContent=data.facts.length+" saved facts · "+data.plan_summaries+" completed-plan summaries";
+      for(const fact of data.facts){
+        const row=node("div",undefined,"memory-row");
+        const label=node("span",fact.key);const edit=node("button","Edit","secondary small"),forget=node("button","Forget","secondary small");
+        edit.type=forget.type="button";
+        edit.addEventListener("click",()=>{key.value=fact.key;value.value=JSON.stringify(fact.value);key.focus();});
+        forget.addEventListener("click",async()=>{if(!confirm("Forget this saved fact?"))return;try{await api("memory",{action:"forget",key:fact.key});await refresh();}catch(error){status.textContent=error.message;}});
+        row.append(label,edit,forget);list.append(row);
+      }
+    }catch(error){status.textContent=error.message;}
+  }
+  save.addEventListener("click",async()=>{try{let parsed;try{parsed=JSON.parse(value.value);}catch{parsed=value.value;}await api("memory",{action:"save",key:key.value.trim(),value:parsed});key.value=value.value="";await refresh();}catch(error){status.textContent=error.message;}});
+  panel.append(heading,status,list,key,value,save);refresh();return panel;
+}
 function audioTestControls() {
   const panel=node("div",undefined,"audio-test");
   const heading=node("h3","Test audio");
   const detail=node("p","Speak after the Listening status appears. Audio is processed locally and discarded.","muted");
-  const mic=node("button","Test microphone","secondary"),speaker=node("button","Test speaker","secondary"),download=node("button","Prepare voice assets","secondary");
-  mic.type=speaker.type=download.type="button";
-  const buttons=node("div",undefined,"audio-test-buttons");buttons.append(mic,speaker,download);
+  const mic=node("button","Test microphone","secondary"),wake=node("button","Test wake phrase","secondary"),speaker=node("button","Test speaker","secondary"),download=node("button","Prepare voice assets","secondary");
+  mic.type=wake.type=speaker.type=download.type="button";
+  const buttons=node("div",undefined,"audio-test-buttons");buttons.append(mic,wake,speaker,download);
   const meter=node("progress");meter.max=1;meter.value=0;meter.setAttribute("aria-label","Live audio level");
   const status=node("p","Ready to test audio.","muted");status.setAttribute("role","status");
   async function run(kind) {
-    audioBusy=true;mic.disabled=speaker.disabled=download.disabled=true;$("locale").disabled=true;
+    audioBusy=true;mic.disabled=wake.disabled=speaker.disabled=download.disabled=true;$("locale").disabled=true;
     try {
       const settings=Object.fromEntries(Object.entries(payload().settings).filter(([key])=>key.startsWith("voice_")||key==="conversation_language"||key==="interface_language"));
       await api("voice-test",{kind,settings});
@@ -177,9 +228,9 @@ function audioTestControls() {
         await new Promise(resolve=>setTimeout(resolve,150));
       }
     } catch(error) {status.textContent=error.message;}
-    finally {audioBusy=false;mic.disabled=speaker.disabled=download.disabled=false;$("locale").disabled=Boolean(state.fields.find(field=>field.key==="interface_language")?.locked);meter.value=0;}
+    finally {audioBusy=false;mic.disabled=wake.disabled=speaker.disabled=download.disabled=false;$("locale").disabled=Boolean(state.fields.find(field=>field.key==="interface_language")?.locked);meter.value=0;}
   }
-  mic.addEventListener("click",()=>run("microphone"));speaker.addEventListener("click",()=>run("speaker"));
+  mic.addEventListener("click",()=>run("microphone"));wake.addEventListener("click",()=>run("wake"));speaker.addEventListener("click",()=>run("speaker"));
   download.addEventListener("click",()=>run("download"));
   panel.append(heading,detail,buttons,meter,status);return panel;
 }
@@ -194,9 +245,16 @@ $("inspect").addEventListener("click",async()=>{try{await api("inspect",{root:$(
 document.querySelectorAll('input[name="retention"]').forEach(input => input.addEventListener("change",()=> {
   $("delete-confirm").hidden=document.querySelector('input[name="retention"]:checked').value!=="delete";
 }));
+function syncFeatureControls(){
+  const get=name=>$("features").querySelector('[name="'+name+'"]');
+  const voice=get("voice"),desktop=get("desktop");
+  if(!voice||!desktop)return;
+  for(const name of ["wake","piper","download_voice"])get(name).disabled=!voice.checked;
+  get("startup").disabled=!desktop.checked;
+}
 function payload() {
   const values={};for(const [key,input] of settingsInputs){if(!input.disabled) values[key]=input.dataset.clear==="true"?null:input.type==="checkbox"?input.checked:input.type==="number"?Number(input.value):input.value;}
-  const selected={};for(const [name] of options){const input=$("features").querySelector('[name="'+name+'"]');selected[name]=Boolean(input?.checked);}
+  const selected={};for(const [name] of options){const input=$("features").querySelector('[name="'+name+'"]');selected[name]=Boolean(input?.checked&&!input.disabled);}
   return {root:$("root").value,settings:values,options:selected,delete_data:document.querySelector('input[name="retention"]:checked').value==="delete",confirmation:$("confirmation").value,backup:$("backup").value};
 }
 async function poll() {

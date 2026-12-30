@@ -250,13 +250,15 @@ def optional_checks(
 
         models = VoiceModels.from_config(config)
         if wake:
-            official = find_spec("openwakeword") is not None and models.wake_onnx_ready()
-            bundled = find_spec("pyopen_wakeword") is not None
-            checks.append(CheckResult(
-                "Local wake word", official or bundled,
-                "OpenWakeWord ONNX assets ready" if official else "Bundled openWakeWord models ready" if bundled
-                else 'Install .[wake] and run forge setup --wake-models',
-            ))
+            from forge.voice.wake import LEGACY_WAKE_PHRASE
+            if config.voice_wake_phrase.casefold() == LEGACY_WAKE_PHRASE.casefold():
+                official = find_spec("openwakeword") is not None and models.wake_onnx_ready()
+                bundled = find_spec("pyopen_wakeword") is not None
+                checks.append(CheckResult("Local wake word", official or bundled,
+                    "OpenWakeWord assets ready" if official or bundled else 'Install .[wake] and run forge setup --wake-models'))
+            else:
+                ready = models.whisper_ready() and find_spec("faster_whisper") is not None and find_spec("sounddevice") is not None
+                checks.append(CheckResult("Local wake word", ready, f'Custom phrase "{config.voice_wake_phrase}" uses local speech recognition' if ready else "Install .[voice] and run forge setup --voice-models"))
         if piper:
             available = find_spec("piper_tts") is not None or find_spec("piper") is not None
             checks.append(CheckResult("Piper dependency", available, "Installed" if available else 'python -m pip install -e ".[piper]"'))
@@ -316,17 +318,19 @@ def print_checks(checks: Sequence[CheckResult], *, no_color: bool = False) -> No
 
 
 def voice_benchmark(config: Config) -> CheckResult:
-    """Measure offline synthesis and decoding using a fixed synthetic phrase."""
+    """Measure offline synthesis and decoding across distinct synthetic commands."""
     from forge.assistant import app_query
     from forge.voice.local import LocalVoice, resample_audio
 
-    phrase = "Open File Manager."
+    targets = ("File Manager", "Firefox", "Calculator", "Terminal")
     voice = LocalVoice(config, lambda _: None)
+    voice.hotwords = ", ".join(targets)
     synthesis: list[float] = []
     recognition: list[float] = []
     correct = 0
     try:
-        for _ in range(4):
+        for target in targets:
+            phrase = f"Open {target}."
             started = time.perf_counter()
             samples, rate = voice.synthesize(phrase)
             synthesis.append(time.perf_counter() - started)
@@ -334,7 +338,8 @@ def voice_benchmark(config: Config) -> CheckResult:
             started = time.perf_counter()
             heard = voice.transcribe(samples)
             recognition.append(time.perf_counter() - started)
-            correct += app_query(heard) == "File Manager"
+            recognized = app_query(heard)
+            correct += recognized is not None and recognized.casefold() == target.casefold()
     except (ForgeError, ImportError, OSError, ValueError) as exc:
         return CheckResult("Offline voice benchmark", False, str(exc))
     def timings(values: list[float]) -> str:

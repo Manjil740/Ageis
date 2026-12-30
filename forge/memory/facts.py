@@ -126,6 +126,18 @@ class FactStore:
         updated = update_json(self.path, upsert)
         return Fact.from_record(key, updated[key])
 
+    def forget(self, key: str) -> None:
+        validate_fact_key(key)
+        ensure_json(self.path, {})
+
+        def remove(raw: JsonValue) -> JsonObject:
+            if not isinstance(raw, dict):
+                raise CorruptDataError(f"{self.path} must contain a JSON object")
+            raw.pop(key, None)
+            return raw
+
+        update_json(self.path, remove)
+
     def remember_plan(self, plan: Plan) -> Fact | None:
         from forge.planner.schema import PlanStatus, StepStatus
 

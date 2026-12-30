@@ -358,6 +358,16 @@ class Researcher:
         self.opener = opener
         self.language = service.config.conversation_language if service.config.conversation_language != "auto" else service.config.interface_language
 
+    def _show_progress(self, urls: list[str]) -> None:
+        if not urls:
+            return
+        self.notify("Research progress", "Opening approved pages:\n" + "\n".join(urls))
+        if self.opener is not None:
+            for url in urls:
+                self.opener(url)
+        elif not open_research_browser(urls):
+            self.notify("Research progress", "A visible browser is unavailable. The evidence report will remain available locally.")
+
     def _discover(self, question: str, limit: int, transparent: bool) -> tuple[list[str], list[str], str | None]:
         config = self.service.config
         search_url = "https://html.duckduckgo.com/html/?" + urlencode({"q": question[:500]})
@@ -368,6 +378,8 @@ class Researcher:
         if not self.consent(approval):
             return [], [], tr(self.language, "Research was declined. I cannot verify the answer from online sources.")
         visited = [search_url]
+        if transparent:
+            self._show_progress([search_url])
         try:
             candidates = self.search(search_url)
             problem = "The search provider returned no usable sources."
@@ -383,6 +395,8 @@ class Researcher:
             if not approved:
                 return [], visited, "The initial search returned no usable sources and the alternate search was declined."
             visited.append(alternate)
+            if transparent:
+                self._show_progress([alternate])
             try:
                 urls = list(dict.fromkeys(url for candidate in self.alternate_search(alternate) if (url := public_url(candidate))))[:limit]
             except ForgeError as exc:
@@ -410,6 +424,8 @@ class Researcher:
                                            "save_verified_facts": config.research_save_facts},
                                            "Approve these exact source pages for retrieval. Transparent mode also opens them in a fresh visible browser profile, where pages may load resources or redirect.")):
             return ResearchResult(question, tr(self.language, "Source retrieval was declined."), tuple(visited), (), ())
+        if transparent:
+            self._show_progress(urls)
         sources = []
         failures: dict[str, str] = {}
         context = ToolContext(Path.cwd(), replace(config, web_enabled=True, step_timeout=min(config.step_timeout, 20)))
@@ -432,6 +448,8 @@ class Researcher:
                             "This source redirected to a different address. Allow retrieval of that exact destination?")
                         if self.consent(request):
                             pending.append(destination)
+                            if transparent:
+                                self._show_progress([destination])
                         else:
                             failures[url] = "Redirect declined by user."
                 continue
@@ -470,8 +488,31 @@ class Researcher:
             }, source_plan_id=None)
             self.notify("Memory updated", question[:100])
         if transparent:
-            self.reveal(outcome, previously_approved=True)
+            self.reveal(outcome, previously_approved=True, already_visible=True)
+        if sources:
+            summary = self.offer_summary(outcome)
+            if summary is not None:
+                outcome = replace(outcome, answer=outcome.answer + f"\n\nSummary saved to {summary}")
         return outcome
+
+    def offer_summary(self, result: ResearchResult) -> Path | None:
+        if result.report is None or not result.sources:
+            return None
+        path = result.report.parent / result.report.stem / "summery.txt"
+        if not self.consent(ConsentRequest(None, "research_summary", Risk.MEDIUM, {"path": str(path), "question": result.question},
+            "Would you like a plain-text summary of the findings and cited sources saved to summery.txt?")):
+            return None
+        if not path.resolve().is_relative_to(self.service.config.data_dir.resolve()):
+            raise ForgeError("The summary location is outside the Forge data directory.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = f"Research summary\n\nQuestion: {result.question}\n\n{result.answer}\n\nSources reviewed:\n" + "\n".join(source.url for source in result.sources) + "\n"
+        try:
+            with path.open("x", encoding="utf-8") as stream:
+                stream.write(text)
+        except FileExistsError:
+            return path
+        self.notify("Summary saved", str(path))
+        return path
 
     def _compare(self, question: str, sources: list[Source]) -> list[Claim]:
         if claim := _date_claim(question, sources):
@@ -511,27 +552,42 @@ class Researcher:
         write_json(directory / f"{identifier}.json", records)
         path = directory / f"{identifier}.html"
         sections = []
-        for url in visited:
+        anchors: dict[str, int] = {}
+        for index, url in enumerate(visited, 1):
             source = by_url.get(url)
             excerpts = [] if source is None else [
                 quote for claim in claims for ref, quote in claim.evidence if ref == source.id
             ]
+            if source is not None:
+                anchors[source.id] = index
             if url in failures:
                 body = f"<p>Unavailable: {escape(failures[url])}</p>"
             elif excerpts:
                 body = "".join("<p><mark>" + escape(excerpt) + "</mark></p>" for excerpt in dict.fromkeys(excerpts))
             else:
                 body = "<p>Reviewed without a corroborated claim.</p>"
-            sections.append(f'<section><a href="{escape(url, quote=True)}">{escape(url)}</a>{body}</section>')
+            label = source.title if source is not None and source.title else f"Source {index}"
+            sections.append(f'<section id="source-{index}"><h3>{escape(label)}</h3><a href="{escape(url, quote=True)}">{escape(url)}</a>{body}</section>')
+        findings = []
+        for claim in claims:
+            citations = " ".join(f'<a href="#source-{anchors[ref]}">[{anchors[ref]}]</a>'
+                                 for ref in dict.fromkeys(ref for ref, _ in claim.evidence) if ref in anchors)
+            findings.append(f"<li>{escape(claim.text)} {citations}</li>")
+        summary = "<ul>" + "".join(findings) + "</ul>" if findings else "<p>No corroborated claims were found in the reviewed sources.</p>"
+        theme = escape(self.service.config.interface_theme, quote=True)
         path.write_text(
-            '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>Forge research evidence</title><style>body{background:#101622;color:#eaf1ff;font:16px/1.6 system-ui;max-width:850px;margin:40px auto;padding:15px}'
-            'section{background:#1b2433;border-radius:18px;padding:20px;margin:15px 0;overflow-wrap:anywhere}a{color:#a0eddf}mark{background:#c3b8ff;color:#1a2030;padding:3px;border-radius:5px}</style>'
-            f"<h1>Research evidence</h1><p>{escape(question)}</p>{''.join(sections)}", encoding="utf-8",
+            '<!doctype html><html lang="en" data-theme="' + theme + '"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>Forge research evidence</title><style>:root{color-scheme:light;--bg:#fafafa;--text:#191919;--panel:#ededed;--mark:#d9d9d9}'
+            ':root[data-theme=dark]{color-scheme:dark;--bg:#141414;--text:#f1f1f1;--panel:#252525;--mark:#4b4b4b}'
+            '@media(prefers-color-scheme:dark){:root[data-theme=system]{color-scheme:dark;--bg:#141414;--text:#f1f1f1;--panel:#252525;--mark:#4b4b4b}}'
+            'body{background:var(--bg);color:var(--text);font:16px/1.6 system-ui;max-width:850px;margin:40px auto;padding:15px}'
+            'h1,h2,h3{line-height:1.3}h3{margin:0 0 8px}section{background:var(--panel);border-radius:14px;padding:20px;margin:15px 0;overflow-wrap:anywhere}'
+            'li{padding:5px 0}a{color:var(--text)}mark{background:var(--mark);color:var(--text);padding:3px;border-radius:5px}</style>'
+            f"<h1>Research evidence</h1><p>{escape(question)}</p><h2>Corroborated findings</h2>{summary}<h2>Sources and highlighted excerpts</h2>{''.join(sections)}</html>", encoding="utf-8",
         )
         return path
 
-    def reveal(self, result: ResearchResult, *, previously_approved: bool = False) -> None:
+    def reveal(self, result: ResearchResult, *, previously_approved: bool = False, already_visible: bool = False) -> None:
         if not previously_approved and not self.consent(ConsentRequest(
             None, "transparent_research", Risk.HIGH, {"urls": list(result.visited)},
             "Open all previously visited source pages in a fresh visible browser profile and highlight cited text where supported. Pages may load their own resources or redirect.",
@@ -546,7 +602,8 @@ class Researcher:
             ]
             fragments = ["text=" + quote(excerpt, safe="") for excerpt in dict.fromkeys(excerpts)]
             target = url + ("#:~:" + "&".join(fragments) if fragments else "")
-            visible.append(target)
+            if fragments or not already_visible:
+                visible.append(target)
         if result.report is not None:
             visible.append(result.report.resolve().as_uri())
         if self.opener is not None:
