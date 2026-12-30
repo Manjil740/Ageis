@@ -1,4 +1,4 @@
-"""Native tray controls for a console-free, wake-activated Forge session."""
+"""Native controls for a console-free, wake-activated Forge session."""
 
 from __future__ import annotations
 
@@ -36,8 +36,8 @@ def run_background(root: Path) -> int:
     prepare_desktop_runtime()
     try:
         from PySide6.QtCore import QObject, Qt, QTimer, Signal
-        from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPalette, QPixmap
-        from PySide6.QtWidgets import QApplication, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget
+        from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPixmap
+        from PySide6.QtWidgets import QApplication, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
     except ImportError as exc:
         raise ForgeError('Install Forge with the desktop option to enable background controls.') from exc
 
@@ -72,6 +72,10 @@ def run_background(root: Path) -> int:
         notice = Signal(str, str)
         dialog = Signal(object)
         settings_ready = Signal(int, str)
+        settings_audio = Signal(int, bool)
+        open_settings = Signal()
+        show_panel = Signal()
+        hide_panel = Signal()
 
     bridge = Bridge()
     panel = QWidget()
@@ -125,25 +129,6 @@ def run_background(root: Path) -> int:
     painter.end()
     icon = QIcon(pixmap)
     panel.setWindowIcon(icon)
-    tray = QSystemTrayIcon(icon, app)
-    tray.setToolTip("Forge — local assistant")
-    menu = QMenu()
-    show_action = QAction("Open Forge", menu)
-    mute_action = QAction(menu)
-    ask_action = QAction("Ask Forge", menu)
-    settings_action = QAction("Settings", menu)
-    quit_action = QAction("Quit Forge", menu)
-    speak_action = QAction("Speak to Forge", menu)
-    silence_action = QAction("Stop speaking", menu)
-    pause_action = QAction("Resume last project", menu)
-    abort_action = QAction("Abort project", menu)
-    for action in (show_action, ask_action, speak_action, mute_action, silence_action, pause_action, abort_action, settings_action, quit_action):
-        menu.addAction(action)
-    tray.setContextMenu(menu)
-    tray_available = QSystemTrayIcon.isSystemTrayAvailable()
-    if not tray_available:
-        app.setQuitOnLastWindowClosed(True)
-
     applied_dark: bool | None = None
 
     def apply_theme() -> None:
@@ -195,7 +180,9 @@ def run_background(root: Path) -> int:
         selection = prompt("Choose an application", [item.name for item in choices])
         return next((item for item in choices if item.name == selection), None)
 
-    worker = BackgroundAssistant(root, bridge.update.emit, prompt, select_application, bridge.notice.emit)
+    worker = BackgroundAssistant(root, bridge.update.emit, prompt, select_application, bridge.notice.emit,
+                                 open_settings=bridge.open_settings.emit, show_panel=bridge.show_panel.emit,
+                                 hide_panel=bridge.hide_panel.emit, startup=os.environ.get("FORGE_LOGIN_START") == "1")
     overlay: OverlayClient | None = None
     overlay_signature: tuple[str, bool] | None = None
     last_update = VoiceUpdate(VoiceState.IDLE)
@@ -221,7 +208,6 @@ def run_background(root: Path) -> int:
         nonlocal last_update
         last_update = update
         status.setText(update.subtitle or update.state.value.capitalize())
-        tray.setToolTip(f"Forge — {status.text()}")
         if overlay is not None:
             overlay.send(update)
 
@@ -230,13 +216,9 @@ def run_background(root: Path) -> int:
         if heading == "Research progress":
             status.setText(detail[:200])
             return
-        if heading in {"Memory updated", "Summary saved"}:
+        if heading not in {"Forge"}:
             from forge.ui.notice import notify as show_notice
             show_notice(heading, detail, theme=worker.config.interface_theme)
-        elif tray_available:
-            tray.showMessage(heading, detail[:200], QSystemTrayIcon.MessageIcon.Information, 4000)
-        else:
-            panel.show()
 
     def toggle_mute() -> None:
         worker.set_muted(not worker.muted.is_set())
@@ -246,23 +228,17 @@ def run_background(root: Path) -> int:
         muted = worker.muted.is_set()
         text = "Unmute microphone" if muted else "Mute microphone"
         mute_button.setText(text)
-        mute_action.setText(text)
         paused = worker.settings_open.is_set()
         available = not muted and not paused and not worker.authorization_pending
         speak_button.setEnabled(available)
-        speak_action.setEnabled(available)
         mute_button.setToolTip("Configured microphone is muted." if muted else "Pause wake listening and microphone capture.")
         silence_button.setEnabled(worker.speech_active.is_set())
-        silence_action.setEnabled(worker.speech_active.is_set())
         active = worker.active_plan is not None
         command = worker.plan_control
         label = "Resume last project" if not active else "Resume project" if command is ControlCommand.PAUSE else "Pause project"
         pause_button.setText(label)
-        pause_action.setText(label)
         pause_button.setEnabled(command is not ControlCommand.ABORT)
-        pause_action.setEnabled(command is not ControlCommand.ABORT)
         abort_button.setEnabled(active and command is not ControlCommand.ABORT)
-        abort_action.setEnabled(active and command is not ControlCommand.ABORT)
 
     def open_panel() -> None:
         panel.show()
@@ -316,9 +292,23 @@ def run_background(root: Path) -> int:
         nonlocal settings_url
         if settings_process is None or settings_process.pid != pid or settings_process.poll() is not None:
             return
+        first_open = settings_url is None
         settings_url = url
+        if first_open:
+            worker.settings_open.clear()
+            refresh()
         if not webbrowser.open(url):
             notify("Settings", f"Open this local address in your browser:\n{url}")
+
+    def settings_audio_changed(pid: int, active: bool) -> None:
+        if settings_process is None or settings_process.pid != pid or settings_process.poll() is not None:
+            return
+        if active:
+            worker.settings_open.set()
+            worker.stop_speaking()
+        else:
+            worker.settings_open.clear()
+        refresh()
 
     def open_settings() -> None:
         nonlocal settings_process, settings_url
@@ -331,7 +321,9 @@ def run_background(root: Path) -> int:
         status.setText("Opening Settings…")
         refresh()
         try:
-            settings_process = subprocess.Popen([sys.executable, "-u", "-m", "main", "settings", "--no-browser"], cwd=root,
+            environment = os.environ.copy()
+            environment["FORGE_SETTINGS_MANAGED"] = "1"
+            settings_process = subprocess.Popen([sys.executable, "-u", "-m", "main", "settings", "--no-browser"], cwd=root, env=environment,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         except OSError as exc:
@@ -348,6 +340,8 @@ def run_background(root: Path) -> int:
                 if match and not found:
                     found = True
                     bridge.settings_ready.emit(process.pid, match[1])
+                elif line.strip() in {"Forge settings audio: on", "Forge settings audio: off"}:
+                    bridge.settings_audio.emit(process.pid, line.strip().endswith("on"))
 
         threading.Thread(target=read_address, args=(settings_process,), daemon=True, name="forge-settings-address").start()
 
@@ -377,42 +371,37 @@ def run_background(root: Path) -> int:
     bridge.notice.connect(notify)
     bridge.dialog.connect(choose_dialog)
     bridge.settings_ready.connect(show_settings_url)
+    bridge.settings_audio.connect(settings_audio_changed)
     mute_button.clicked.connect(toggle_mute)
-    mute_action.triggered.connect(toggle_mute)
     ask_button.clicked.connect(submit_text)
     request_input.returnPressed.connect(submit_text)
-    ask_action.triggered.connect(ask_text)
     speak_button.clicked.connect(request_voice)
-    speak_action.triggered.connect(request_voice)
     silence_button.clicked.connect(worker.stop_speaking)
-    silence_action.triggered.connect(worker.stop_speaking)
     pause_button.clicked.connect(pause_or_resume)
-    pause_action.triggered.connect(pause_or_resume)
     abort_button.clicked.connect(abort_project)
-    abort_action.triggered.connect(abort_project)
     settings_button.clicked.connect(open_settings)
-    settings_action.triggered.connect(open_settings)
     quit_button.clicked.connect(quit_background)
-    quit_action.triggered.connect(quit_background)
-    show_action.triggered.connect(open_panel)
-    tray.activated.connect(lambda reason: open_panel() if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
     refresh()
     apply_theme()
-    if tray_available:
-        tray.show()
-    else:
-        panel.show()
+    bridge.open_settings.connect(open_settings)
+    bridge.show_panel.connect(open_panel)
+    bridge.hide_panel.connect(panel.hide)
+    if os.environ.get("FORGE_LOGIN_START") != "1" and os.environ.get("FORGE_SILENT_START") != "1":
+        open_panel()
     timer = QTimer(app)
     timer.timeout.connect(tick)
     timer.start(250)
     thread = threading.Thread(target=worker.run, daemon=True, name="forge-background")
     thread.start()
+    ready = root / ".forge-ready"
+    if (root / ".forge-install.json").is_file() and not ready.is_symlink():
+        ready.touch()
     try:
         return app.exec()
     finally:
         worker.shutdown()
+        ready.unlink(missing_ok=True)
         thread.join(timeout=3)
-        tray.hide()
         if overlay is not None:
             overlay.__exit__(None, None, None)
         if handler is not None:

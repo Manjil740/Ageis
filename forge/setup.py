@@ -122,6 +122,8 @@ def configure_profile(base_dir: Path, profile: ModelProfile, *, update: bool = F
 
 def required_ollama_models(config: Config) -> tuple[str, ...]:
     models = [config.model_plan, config.model_fast] if config.llm_provider == "ollama" else []
+    if config.llm_provider == "ollama" and config.model_chat:
+        models.append(config.model_chat)
     models.append(config.model_embed)
     return tuple(dict.fromkeys(models))
 

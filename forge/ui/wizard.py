@@ -10,6 +10,7 @@ import os
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -21,7 +22,7 @@ from forge.errors import ForgeError, ConfigError
 from forge.i18n import CATALOGUES
 from forge.languages import LANGUAGES
 from forge.install_manager import (
-    MANIFEST, attach_data, data_locations, default_data_dir, default_install_dir, hardware_summary,
+    MANIFEST, SOURCE_ROOT, _ensure_venv, _python, _run, attach_data, data_locations, default_data_dir, default_install_dir, hardware_summary,
     install_forge, uninstall_forge, _manifest, _sync_shortcut,
 )
 from forge.storage import write_json
@@ -47,6 +48,8 @@ class Wizard:
         self.error: str | None = None
         self.worker: threading.Thread | None = None
         self.hardware = hardware_summary()
+        self.preview_directory: tempfile.TemporaryDirectory | None = None
+        self.preview_audio: bytes | None = None
         self.voice_status: dict = {"running": False, "level": 0.0, "message": "Ready to test audio."}
 
     def config(self) -> Config:
@@ -103,7 +106,7 @@ class Wizard:
                 if isinstance(stored, dict):
                     feature_options = {key: value for key, value in stored.items() if key in _CHOICES and type(value) is bool}
                 feature_options.update({"desktop": manifest.get("desktop_background", True) is True,
-                                        "wake": config.voice_wake_word, "automation": config.desktop_control,
+                                        "wake": config.voice_wake_word if "desktop_background" in manifest else True, "automation": config.desktop_control,
                                         "startup": config.start_with_system})
             return {"mode": self.mode, "root": str(self.root), "fields": fields, "feature_options": feature_options,
                     "profiles": {name: {"description": profile.description, "overrides": profile.overrides} for name, profile in PROFILES.items()},
@@ -154,17 +157,103 @@ class Wizard:
     def start_voice_test(self, payload: dict) -> None:
         kind = payload.get("kind")
         settings = payload.get("settings", {})
-        if self.mode != "settings" or kind not in {"microphone", "speaker", "wake", "download", "models"} or not isinstance(settings, dict):
+        allowed = {"preview"} if self.mode == "install" else {"microphone", "speaker", "wake", "download", "models"} if self.mode == "settings" else set()
+        if kind not in allowed or not isinstance(settings, dict):
             raise ConfigError("Audio testing is available in the installed settings interface")
         config = merge_values(self.config(), {key: value for key, value in settings.items() if key.startswith(("voice_", "model_")) or key in {"conversation_language", "interface_language", "llm_provider", "ollama_url"}}, self.root)
         with self.lock:
             if self.running or self.voice_status["running"]:
                 raise ConfigError("Another operation is already running")
             self.voice_status = {"running": True, "level": 0.0, "message": "Preparing local audio…"}
-        threading.Thread(target=self._voice_test, args=(kind, replace(config, voice_max_seconds=8)), daemon=True).start()
+        threading.Thread(target=self._voice_test_with_hold, args=(kind, replace(config, voice_max_seconds=8)), daemon=True).start()
+
+    def _voice_test_with_hold(self, kind: str, config: Config) -> None:
+        managed_audio = (self.mode == "settings" and kind in {"microphone", "speaker", "wake"}
+                         and os.environ.get("FORGE_SETTINGS_MANAGED") == "1")
+        if managed_audio:
+            print("Forge settings audio: on", flush=True)
+            # The background process releases its microphone and speaker before this test.
+            time.sleep(.65)
+        try:
+            self._voice_test(kind, config)
+        finally:
+            if managed_audio:
+                print("Forge settings audio: off", flush=True)
+
+    def _preview_voice(self, config: Config) -> None:
+        """Build a short WAV from the selected voice, without opening the microphone."""
+        if self.preview_directory is None:
+            self.preview_directory = tempfile.TemporaryDirectory(prefix="forge-voice-preview-")
+        root = Path(self.preview_directory.name)
+        self.preview_audio = None
+        def progress(message: str) -> None:
+            with self.lock:
+                self.voice_status["message"] = message
+        python = None
+        for candidate in dict.fromkeys([_python(self.root), _python(SOURCE_ROOT), Path(sys.executable), _python(root)]):
+            if not candidate.is_file():
+                continue
+            check = "import numpy, kokoro_onnx; import forge.voice.local" + ("; import piper" if config.voice_tts_engine == "piper" else "")
+            result = subprocess.run([str(candidate), "-c", check], cwd=SOURCE_ROOT, capture_output=True, timeout=15)
+            if result.returncode == 0:
+                python = candidate
+                break
+        if python is None:
+            _ensure_venv(root, progress, self.cancel)
+            python = _python(root)
+            extras = "voice,piper" if config.voice_tts_engine == "piper" else "voice"
+            _run([str(python), "-m", "pip", "install", f"{SOURCE_ROOT}[{extras}]"], root, progress, self.cancel)
+        from forge.settings import serializable_config
+        values = serializable_config(config, redact=True)
+        values["data_dir"] = str(root / "assets")
+        values["llm_api_key"] = ""
+        values["ipc_token"] = ""
+        script = """
+import json, sys, wave
+from pathlib import Path
+import numpy as np
+from forge.config import Config
+from forge.voice.models import VoiceModels, reuse_voice_assets, prepare_piper_models, _download, _KOKORO_RELEASE, KOKORO_MODEL, KOKORO_VOICES
+from forge.voice.local import LocalVoice
+values = json.load(sys.stdin)
+values["data_dir"] = Path(values["data_dir"])
+config = Config(**values)
+for source in sys.argv[2:]:
+    reuse_voice_assets(config, Path(source), include_piper=config.voice_tts_engine == "piper")
+models = VoiceModels.from_config(config)
+if config.voice_tts_engine == "piper":
+    if not models.piper_ready("en"):
+        prepare_piper_models(config, "en")
+elif not models.kokoro_ready():
+    _download(_KOKORO_RELEASE + KOKORO_MODEL, models.kokoro)
+    _download(_KOKORO_RELEASE + KOKORO_VOICES, models.voices)
+voice = LocalVoice(config, lambda _: None)
+samples, rate = voice.synthesize("Hello! It's nice to meet you. This is how I'll sound when we talk.")
+with wave.open(sys.argv[1], "wb") as output:
+    output.setnchannels(1)
+    output.setsampwidth(2)
+    output.setframerate(rate)
+    output.writeframes((np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes())
+"""
+        progress("Preparing and synthesizing your selected voice…")
+        output = root / "preview.wav"
+        previous_data = load_config(base_dir=SOURCE_ROOT).data_dir
+        environment = os.environ.copy()
+        for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+            environment.pop(key, None)
+        result = subprocess.run([str(python), "-c", script, str(output), str(config.data_dir), str(previous_data)],
+                                cwd=SOURCE_ROOT, input=json.dumps(values), text=True, capture_output=True,
+                                env=environment, timeout=300, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        if result.returncode or not output.is_file():
+            raise ConfigError(result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "Voice preview could not be prepared.")
+        self.preview_audio = output.read_bytes()
+        progress("Preview ready. Listen, then choose your preferred voice.")
 
     def _voice_test(self, kind: str, config: Config) -> None:
         try:
+            if kind == "preview":
+                self._preview_voice(config)
+                return
             if kind == "models":
                 if config.llm_provider != "ollama":
                     raise ConfigError("Model preparation is available for local Ollama.")
@@ -227,7 +316,7 @@ class Wizard:
                 message = "Recognized: " + heard if heard else MICROPHONE_OVERLOAD if issue == "clipping" else "No clear speech recognized. Check the microphone and try again."
             with self.lock:
                 self.voice_status["message"] = message
-        except (ForgeError, OSError, ImportError, ValueError) as exc:
+        except (ForgeError, OSError, ImportError, ValueError, subprocess.TimeoutExpired) as exc:
             with self.lock:
                 self.voice_status["message"] = str(exc)
         finally:
@@ -289,7 +378,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         self.end_headers()
         try:
             self.wfile.write(value)
@@ -323,6 +412,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.wizard.memory())
             except ForgeError as exc:
                 self._json(400, {"error": str(exc)})
+        elif route == "api/voice-preview":
+            with self.server.wizard.lock:
+                data = self.server.wizard.preview_audio
+            if data is None:
+                self._json(404, {"error": "No preview is ready"})
+            else:
+                self._reply(200, data, "audio/wav")
         elif route == "api/voice-test":
             with self.server.wizard.lock:
                 self._json(200, dict(self.server.wizard.voice_status))
@@ -395,4 +491,6 @@ def serve_wizard(mode: str, *, location: Path | None = None, open_browser: bool 
         if wizard.worker is not None and wizard.worker.is_alive():
             wizard.cancel.set()
             wizard.worker.join(timeout=15)
+    if wizard.preview_directory is not None:
+        wizard.preview_directory.cleanup()
     return 0

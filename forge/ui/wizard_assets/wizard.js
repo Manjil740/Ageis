@@ -14,9 +14,9 @@ function localizeStatic(){
 }
 const options = [
   ["voice","Offline voice","Natural Kokoro speech and Whisper recognition",true],
-  ["desktop","Desktop overlay","Animated subtitles and tray controls; prepares a private X11 library if needed",true],
+  ["desktop","Desktop overlay","Animated subtitles and a hidden background assistant; prepares a private X11 library if needed",true],
   ["automation","Visible desktop control","Keyboard, mouse and local screen recognition",true],
-  ["wake","Wake phrase","Listen locally for your customizable wake phrase",true],
+  ["wake","Allow background wake listening","Keep the microphone available while your session is active. Forge processes speech locally and wakes only for your chosen phrase.",true],
   ["piper","Piper fallback","An additional offline speaking voice",false],
   ["pull_models","Download selected AI models","Reuse local Ollama assets when available",true],
   ["download_voice","Prepare voice assets","Reuse existing local speech models or download missing assets",true],
@@ -44,7 +44,7 @@ function makeField(field) {
   const wrapper = node("div",undefined,"field" + (field.type === "checkbox" ? " checkfield" : ""));
   const id = "setting-" + field.key;
   const label = node("label",field.label); label.htmlFor = id;
-  const input = field.choices.length ? node("select") : node("input");
+  const input = field.choices.length ? node("select") : node(field.type === "textarea" ? "textarea" : "input");
   input.id = id; input.name = field.key;
   if (field.choices.length) {
     for (const choice of field.choices) {
@@ -53,7 +53,7 @@ function makeField(field) {
       const voiceLabel=field.key==="voice_name"&&/^[ab][fm]_/.test(choice)?choice.slice(3).replace(/^./,letter=>letter.toUpperCase())+" · "+(choice[0]==="a"?"US":"UK")+" "+(choice[1]==="f"?"female":"male"):label;
       const o=node("option",voiceLabel);o.value=choice;input.append(o);
     }
-  } else input.type = field.type;
+  } else if(field.type !== "textarea") input.type = field.type;
   if (field.type === "checkbox") input.checked = field.value;
   else input.value = field.value ?? "";
   if (field.type === "password") input.placeholder = t(field.configured ? "Saved value (leave blank to keep)" : "Optional");
@@ -144,6 +144,7 @@ function render(data, languageOverride) {
         section.append(list);
       }
       if(group==="Voice and audio" && data.mode==="settings") section.append(audioTestControls());
+      if(group==="Voice and audio" && data.mode==="install") section.append(voicePreviewControls());
       if(group==="Models and resources" && data.mode==="settings") section.append(modelControls());
       if(group==="Privacy and storage" && data.mode==="settings") section.append(memoryControls());
       $("settings").append(section);
@@ -207,6 +208,36 @@ function memoryControls(){
   }
   save.addEventListener("click",async()=>{try{let parsed;try{parsed=JSON.parse(value.value);}catch{parsed=value.value;}await api("memory",{action:"save",key:key.value.trim(),value:parsed});key.value=value.value="";await refresh();}catch(error){status.textContent=error.message;}});
   panel.append(heading,status,list,key,value,save);refresh();return panel;
+}
+function voicePreviewControls() {
+  const panel=node("div",undefined,"audio-test");
+  const button=node("button","Preview selected voice","secondary");
+  button.type="button";
+  const player=node("audio");player.controls=true;player.hidden=true;
+  const status=node("p","The preview uses the selected offline voice. Missing voice assets or dependencies may be downloaded when you click Preview.","muted");
+  status.setAttribute("role","status");
+  button.addEventListener("click",async()=>{
+    if(audioBusy)return;
+    audioBusy=true;button.disabled=true;$("submit").disabled=true;
+    player.pause();player.hidden=true;
+    try {
+      await api("voice-test",{kind:"preview",settings:payload().settings});
+      for(;;){
+        const update=await api("voice-test");status.textContent=update.message;
+        if(!update.running)break;
+        await new Promise(resolve=>setTimeout(resolve,250));
+      }
+      const response=await fetch(base+"api/voice-preview");
+      if(response.ok){
+        if(player.src)URL.revokeObjectURL(player.src);
+        player.src=URL.createObjectURL(await response.blob());player.hidden=false;
+        player.play().catch(()=>{});
+      }
+    } catch(error){status.textContent=error.message;}
+    finally{audioBusy=false;button.disabled=false;$("submit").disabled=false;}
+  });
+  panel.append(node("h3","Hear your assistant"),status,button,player);
+  return panel;
 }
 function audioTestControls() {
   const panel=node("div",undefined,"audio-test");

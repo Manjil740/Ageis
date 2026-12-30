@@ -118,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
     assistant.add_argument("--no-overlay", action="store_true")
     assistant.add_argument("--language", choices=(*LANGUAGES, "auto"))
     _execution_flags(assistant)
-    commands.add_parser("background", help="Run the console-free desktop assistant with wake listening and tray controls")
+    commands.add_parser("background", help="Run the console-free desktop assistant with wake listening and hidden controls")
     return parser
 
 

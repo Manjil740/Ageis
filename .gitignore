@@ -9,16 +9,16 @@
 !/forge_launch.py
 !/install.py
 !/uninstall.py
-# Application and test source code.
+# Application source code.
 !/forge/
 !/forge/**/
 !/forge/**/*.py
 !/forge/**/*.js
 !/forge/**/*.css
 !/forge/**/*.html
-!/tests/
-!/tests/**/
-!/tests/**/*.py
+/tests/
+**/test_*.py
+**/*_test.py
 
 # Never include generated Python files, environments, caches, or local data.
 __pycache__/

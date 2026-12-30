@@ -121,3 +121,6 @@ button:disabled { cursor: wait; opacity: .55; }
 .memory-row span {flex:1;overflow-wrap:anywhere;min-width:120px}
 .audio-test textarea {width:100%;min-height:86px;font:inherit;padding:10px;border-radius:10px;resize:vertical;color:inherit;background:transparent}
 .audio-test > input,.audio-test > textarea {margin-bottom:10px}
+
+.audio-test audio { display:block; width:100%; margin-top:12px; }
+.field textarea { min-height:100px; resize:vertical; }

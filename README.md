@@ -61,7 +61,7 @@ Forge's planning quality depends on the selected model, the goal and available r
 | Additional languages | Upcoming feature (Nepali, Mandarin, Hindi, Spanish, French and Italian) |
 | Explicit application closure | Available on request |
 | Console-free launcher and sign-in startup | Default managed desktop installation |
-| Desktop push-to-talk, interrupt speech and project controls | Available from the Forge panel and tray |
+| Desktop push-to-talk, interrupt speech and project controls | Available from the Forge control panel |
 | Rootless X11 cursor-library and model-cache reuse | Compatible Debian/Ubuntu/Mint installations |
 | Trusted missing-app discovery and downloads | Permission-based Flathub or WinGet catalog |
 | System, light and dark settings themes | System by default |
@@ -132,7 +132,7 @@ Download this repository using GitHub's **Code → Download ZIP**, extract it, a
 └────────────────────────────────────────────────────┘
 ```
 
-The illustration shows the default choices. The actual wizard also displays device-specific prerequisites, data and installation locations, optional voices, and advanced resource and privacy settings. After setup, the same browser layout is available from the Forge tray menu. The uninstaller uses a matching layout with retention, backup and removal options.
+The illustration shows the default choices. The actual wizard also displays device-specific prerequisites, data and installation locations, optional voices, and advanced resource and privacy settings. After setup, the same browser layout is available from the Forge control panel or a spoken customization request. The uninstaller uses a matching layout with retention, backup and removal options.
 
 ### Windows 10/11 installation (PowerShell)
 
@@ -145,7 +145,7 @@ The illustration shows the default choices. The actual wizard also displays devi
    py -3.12 install.py
    ```
 
-4. Follow the graphical installer in your browser. Keep the **Starter** profile for the lowest model resource use. Keep **Offline voice**, **Desktop overlay**, **Visible desktop control**, **Wake phrase**, **Download selected AI models**, **Prepare voice assets**, **Application shortcut** and **Start with system** selected for the full assistant. The default wake phrase is **Forge**. Set a custom phrase in Voice and audio. Choose a custom installation location and data directory if needed.
+4. Follow the graphical installer in your browser. Keep the **Starter** profile for the lowest model resource use. A separately configurable instruction-tuned conversation model can improve ordinary dialogue at additional memory and inference cost. On a device with an existing Qwen2.5 1.5B Instruct model, choose it in **Conversation model** while keeping the 0.5B task and planning models. The voice preview and the conversation model can be changed independently. Keep **Offline voice**, **Desktop overlay**, **Visible desktop control**, **Wake phrase**, **Download selected AI models**, **Prepare voice assets**, **Application shortcut** and **Start with system** selected for the full assistant. The default wake phrase is **Forge**. Choose whether Forge may listen for it while the device is on. Set a custom phrase in Voice and audio. Use **Preview selected voice** to hear the chosen Kokoro or Piper voice before committing. Adjust **Speaking speed (%)** and **Sentence pause (ms)** until it sounds natural. Set your name, gender or neutral greeting, speaking style and conversation preferences in Personalization. Choose a custom installation location and data directory if needed.
 5. Wait for installation and the runtime checks to finish. The application shortcut starts Forge in the background without a console. Start with system also launches it after successful installation and when you sign in. You can also start Forge from PowerShell using the default installation location
 
    ```powershell
@@ -155,7 +155,7 @@ The illustration shows the default choices. The actual wizard also displays devi
    & $ForgeExe background
    ```
 
-The tray icon opens Settings. For optional terminal voice or standalone settings, use the following commands after muting the background microphone.
+Open Forge from the application menu or say “Forge, open settings.” For optional terminal voice or standalone settings, use the following commands after muting the background microphone.
 
 ```powershell
 & $ForgeExe voice --no-wake-word
@@ -194,7 +194,7 @@ forge_cli="$forge_root/.venv/bin/forge"
 "$forge_cli" background
 ```
 
-Access Settings from the tray. For an optional terminal voice session, mute or quit the background assistant first.
+Open Forge from the application menu or say “Forge, open settings.” For an optional terminal voice session, mute or quit the background assistant first.
 
 ```bash
 "$forge_cli" voice --no-wake-word
@@ -256,7 +256,7 @@ The following examples use `forge` from an activated virtual environment. With a
 
 #### Everyday background use
 
-The default managed desktop installation starts Forge without a terminal. Click its application-menu shortcut again or open its tray icon to display the control panel. Type a goal directly into the request field and press Enter or Send. **Speak** records one request even when wake listening is disabled. **Mute microphone** pauses both wake detection and manual recording. **Stop speaking** interrupts speech playback.
+The default managed desktop installation starts Forge without a terminal. Open its application-menu shortcut or say “Forge, show controls” to display the control panel. The sign-in process starts hidden with no tray icon. Type a goal directly into the request field and press Enter or Send. **Speak** records one request even when wake listening is disabled. **Mute microphone** pauses both wake detection and manual recording. **Stop speaking** interrupts speech playback.
 
 ```text
    Say “Forge” or “Hey Forge”
@@ -265,19 +265,19 @@ The default managed desktop installation starts Forge without a terminal. Click 
      Listening bubble and subtitle
                 │
                 ▼
-       Review or edit transcript
+      Respond to a normal request
                 │
                 ▼
-  Approve any required external action
+  Speak approval for major actions
                 │
                 ▼
      Forge acts and speaks its result
                 │
                 ▼
-       Background wake standby
+  Follow-up conversation or wake standby
 ```
 
-Say “Forge”, then speak your request when the listening bubble appears. Forge also attempts to recognize a command immediately following the wake phrase. Review the text before approving its action. Use **Mute microphone** to pause wake listening and recording; typed requests still work. When opening Settings from the tray, Forge temporarily holds its microphone independently of your mute preference. Use **Close wizard** to finish the settings session. The prior mute choice remains in effect. If you accidentally close the browser tab first, click Settings again to reopen the same local session. In Voice and audio, **Test wake phrase** checks the configured phrase without executing the recognized request.
+Say “Forge”, then speak your request when the listening bubble appears. Forge also attempts to recognize a command immediately following the wake phrase. Speak naturally without pressing Enter or confirming routine requests. For a suggested app correction or consequential action, Forge asks a short question and accepts a clear spoken yes or no. After a response, follow up within about 12 seconds, or say “bye” to return to wake-only standby. Use **Mute microphone** to pause wake listening and recording; typed requests still work. Settings can stay open while Forge listens for its wake phrase. Audio tests temporarily hold the background microphone and resume it when the test finishes. The prior mute choice remains in effect. Use **Close wizard** to end the settings session, or reopen Settings to return to the same session if its tab was closed. In Voice and audio, **Test wake phrase** checks the configured phrase without executing the recognized request.
 
 When a project is active, use **Pause project**, **Resume project** or **Abort project**. Pause takes effect at a safe execution checkpoint, and abort preserves completed files. If the app is closed or a process is interrupted, choose **Resume last project** to continue from the saved checkpoint. Forge's status and response area show the current step or the reason execution stopped.
 
@@ -296,9 +296,11 @@ When a project is active, use **Pause project**, **Resume project** or **Abort p
 └────────────────────────────────────────────────────┘
 ```
 
-In the browser Settings, select **Appearance** for system, light or dark theme; **Models and resources** to select or download local models; **Voice and audio** to customize the wake phrase, microphone, recognition model and voice; and **Privacy and storage** to view, edit or forget learned facts. Completed-plan summaries remain available from saved plan history. For managed desktop installs, the sign-in setting controls the owned startup entry.
+In the browser Settings, select **Personalization** to set your name, optional gender for greetings, speaking style, conversation preferences and sign-in greeting; **Appearance** for system, light or dark theme; **Models and resources** to select or download local models; **Voice and audio** to customize the wake phrase, microphone, recognition model and voice; and **Privacy and storage** to view, edit or forget learned facts. Completed-plan summaries remain available from saved plan history. For managed desktop installs, the sign-in setting controls the owned startup entry.
 
 #### Interactive requests
+
+You can ask “Who are you?”, “What model do you use?”, “What can you do?”, “What voice are you using?”, “Are you listening?” or “What is your wake phrase?” Forge answers from its configured models, enabled capabilities and runtime microphone state.
 
 ```bash
 forge assistant
@@ -372,7 +374,7 @@ forge doctor --voice --wake
 forge background
 ```
 
-Standby audio is processed transiently in memory. The microphone closes during transcription, planning and playback. The wake recognizer requires an exact phrase at the start of the decoded speech, and short uncertain transcriptions receive a bounded second pass. Transcript confirmation and ordinary action approvals still apply. Use the tray mute button or disable wake listening in Settings when you prefer typed requests. For the optional Piper voice:
+Standby audio is processed transiently in memory. The microphone closes during transcription, planning and playback. The wake recognizer requires an exact phrase at the start of the decoded speech, and short uncertain transcriptions receive a bounded second pass. In background mode only unclear app corrections and consequential actions require confirmation. Use the control-panel mute button or disable wake listening in Settings when you prefer typed requests. For the optional Piper voice:
 
 ```bash
 python -m pip install -e ".[piper]"
@@ -485,7 +487,7 @@ Forge also saves the completed plan and step logs under its data directory. Try 
 
 For a more complex project, use an empty workspace and install Flask in the Python environment running project tests, or allow a reviewed dependency installation. Run `forge new "build a flask todo api with tests" --workspace PATH --plan-only` and inspect the resulting plan before execution. The compact planner now asks the local model for a typed resource contract and generates a consistent CRUD implementation and tests. On Linux, the 1.5B TODO API plan completed in 8.31 seconds and the 0.5B inventory API plan in 8.54 seconds. Both generated test suites and independent HTTP checks passed. Other Python project types use a validated file manifest and source generation. Explicit basic arithmetic APIs and simple JSON list-of-records load/append contracts can use independently generated implementations or pytest cases based on the requested behavior. Other explicitly named function APIs can use declarative JSON test scenarios with temporary-file fixtures. The default model completed a real JSON expense tracker and passed independent persistence, returned-record and invalid-input checks. The default 0.5B model can still generate incorrect or repetitive tests in open-ended projects; Forge rejects invalid imports, copied implementations, and obviously incorrect arithmetic expectations in explicitly requested calculator tests. Failed verifications keep the plan available for correction.
 
-The reproducible offline acceptance fixture uses a scripted planning response. Phase 11 also exercised the exact TODO goal with the installed 0.5B model, killed a temporary runner after its first durable completion, resumed, and verified the completed file was byte-identical with the same modification time. Both generated and independent CRUD tests passed. See [the acceptance test](tests/test_release_acceptance.py) for the exact generated files and assertions.
+The reproducible offline acceptance fixture uses a scripted planning response. Phase 11 also exercised the exact TODO goal with the installed 0.5B model, killed a temporary runner after its first durable completion, resumed, and verified the completed file was byte-identical with the same modification time. Both generated and independent CRUD tests passed. The exact generated files and assertions are retained in the private local acceptance suite.
 
 ## 6. JSON field reference
 
@@ -640,6 +642,8 @@ The graphical settings and installer let you choose a different data directory. 
 | FORGE_OLLAMA_URL | http://localhost:11434 | Embedding endpoint with other planning providers |
 | FORGE_VOICE_STT_MODEL | base | tiny/base/small, including .en variants |
 | FORGE_VOICE_NAME | af_heart | Kokoro voice preset |
+| FORGE_VOICE_SPEED_PERCENT | 106 | Adjustable speaking rate |
+| FORGE_VOICE_PAUSE_MS | 120 | Adjustable sentence pause |
 | FORGE_VOICE_LANGUAGE | en-us | Kokoro synthesis language |
 | FORGE_VOICE_THREADS | 2 | Speech processing CPU threads |
 | FORGE_VOICE_MAX_SECONDS | 30 | Maximum goal recording duration |
@@ -651,7 +655,13 @@ The graphical settings and installer let you choose a different data directory. 
 | FORGE_VOICE_WAKE_WORD | true | Enable local wake listening |
 | FORGE_VOICE_WAKE_PHRASE | Forge | Custom English wake phrase |
 | FORGE_VOICE_MICROPHONE_MUTED | false | Start with the microphone muted |
-| FORGE_START_WITH_SYSTEM | true | Managed desktop sign-in startup |
+| FORGE_START_WITH_SYSTEM | true | Hidden managed desktop sign-in startup |
+| FORGE_USER_NAME | empty | Name or nickname for conversation |
+| FORGE_USER_GENDER | unspecified | Optional greeting honorific: male, female, nonbinary or unspecified |
+| FORGE_ASSISTANT_STYLE | Friendly, thoughtful and concise | Preferred speaking style |
+| FORGE_ASSISTANT_RULES | empty | Personal conversation preferences |
+| FORGE_STARTUP_GREETING | true | Spoken greeting on sign-in |
+| FORGE_MODEL_CHAT | empty | Optional conversation-specific model; empty uses fast model |
 | FORGE_INTERFACE_THEME | system | System, light or dark |
 | FORGE_APP_DOWNLOAD_ENABLED | true | Permission-based trusted catalog downloads |
 | FORGE_VOICE_WAKE_THRESHOLD | 60 | Threshold for optional legacy dedicated wake detector |
@@ -667,7 +677,7 @@ Keep IPC tokens and optional API keys private. Setting a remote provider explici
 | `forge doctor` | Installation/model checks, with `--voice --desktop --wake --piper --automation` for additional checks and `--voice-benchmark` for synthetic voice timings |
 | `forge setup` | `--profile starter/lightweight/tiny/balanced`, `--apply-profile`, `--pull`, `--voice-models`, `--wake-models`, `--piper-models` |
 | `forge settings` | Local configuration wizard |
-| `forge background` | Console-free desktop assistant and tray controls |
+| `forge background` | Console-free desktop assistant and on-demand controls |
 | `forge assistant` | Interactive conversation, project planning and desktop requests |
 | `forge ask REQUEST` | Direct question, with `--deep`, `--transparent`, and repeatable `--source URL` research options |
 | `forge new GOAL` | `--workspace PATH`, repeated `--constraint TEXT`, `--plan-only`, execution flags |
@@ -740,7 +750,7 @@ Back up the `plans/`, `memory/`, `logs/` and `settings.json` inside your chosen 
 | Tests cannot import Flask or another project package | Install that reviewed project dependency in the interpreter used by `run_tests`. |
 | Memory search falls back to keywords | Check Ollama and `FORGE_MODEL_EMBED`. Durable facts are kept and indexing retries later. |
 | Voice assets are missing | Prepare `--voice-models` while connected, or `--piper-models` for Piper. |
-| Microphone captures the wrong text | Select the correct microphone, check input level and background noise, and try the Whisper Base model. Review or edit the transcript before confirming. |
+| Microphone captures the wrong text | Select the correct microphone, check input level and background noise, and try the Whisper Base model. Use the overlay subtitle or audio test in Settings to check recognition. |
 | Forge reports microphone overload | Lower the system microphone capture gain or internal microphone boost, then run the microphone test in settings again. |
 | Qt overlay cannot open | Install the desktop extra and applicable Qt/PortAudio libraries in the [Linux installation instructions](#linux-installation-ubuntu-debian-mint-and-other-distributions). |
 | Linux visible app launching is unavailable | Check whether you use X11 or Wayland and run `forge doctor --automation`. Native Wayland support is upcoming. |
@@ -815,7 +825,7 @@ python -m pip install -e ".[dev]"
 python -m pytest -q
 ```
 
-The offline suite uses `tests/fake_host.py` to script completions and HTTP replies independently of local model availability.
+The developer test commands above and examples below require the locally retained test suite, which is excluded from the public repository. The offline suite uses `tests/fake_host.py` to script completions and HTTP replies independently of local model availability.
 
 ```python
 from tests.fake_host import FakeHost, HTTPReply
@@ -825,7 +835,7 @@ embedding_host = FakeHost(post_responses=[HTTPReply({"embeddings": [[1.0, 0.0]]}
 
 Coverage includes schema validation, storage and concurrent updates, planning repair, consent, command execution, retries/replans, budgets, abrupt process interruption, memory, CLI, controls, parallel scheduling, optional network retrieval, authenticated IPC and voice state processing. Optional Qt tests skip when the corresponding dependency is unavailable.
 
-For real-device verification, run `forge doctor --voice --desktop --automation --wake`, then `forge doctor --voice-benchmark` to measure synthetic recognition and speech without activating the microphone. Test your actual microphone and speaker in `forge settings` and review a small plan before allowing its execution. The final Linux regression suite passed **472 tests**. The main release checks also passed with the installed local model and cached dependencies. Native Windows and Wayland acceptance, new natural-microphone samples using the final speech changes, and general compact-model project reliability remain open.
+For real-device verification, run `forge doctor --voice --desktop --automation --wake`, then `forge doctor --voice-benchmark` to measure synthetic recognition and speech without activating the microphone. Test your actual microphone and speaker in `forge settings` and review a small plan before allowing its execution. The updated Linux regression suite passed **484 tests**, including conversation routing, wake follow-ups, spoken approvals, self-knowledge and smooth speech pacing. Test sources are retained locally and excluded from GitHub. The actual Linux upgrade repaired the missing private X11 cursor library, verified every doctor check and started the hidden listener. A live microphone comparison recognized all three English follow-up samples with no clipping. A second live test confirmed a wake greeting, ordinary conversation using the locally installed 1.5B instruction model, and “Bye” returning to standby. That model produced a short conversational reply in 6.16 seconds in a measured warm test, while the 0.5B model remains available for low-resource project work. The user also verified the spoken customization request, hidden sign-in greeting, smoother speech pacing and accurate self-description. Updated synthetic command recognition passed 4/4 with warm speech synthesis at 1.80 seconds and recognition at 1.10 seconds median. Natural speech can still vary by microphone and accent. Native Windows, Wayland and broader open-ended project reliability remain pending.
 
 ## 16. FAQ and roadmap
 

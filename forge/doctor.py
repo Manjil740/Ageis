@@ -197,6 +197,7 @@ def run_doctor(
         [
             _model_check("Planner model", config.model_plan, models, ollama=local_provider),
             _model_check("Fast model", config.model_fast, models, ollama=local_provider),
+            *([_model_check("Conversation model", config.model_chat, models, ollama=local_provider)] if config.model_chat else []),
             _model_check("Embedding model", config.model_embed, embedding_models, ollama=True),
         ]
     )

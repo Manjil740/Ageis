@@ -48,16 +48,18 @@ def capture_speech(
     max_seconds: int,
     on_frame: Callable[[Audio], None],
     wait_indefinitely: bool = False,
+    start_ms: int = 6000,
 ) -> Audio | None:
     """Keep short pre-roll and trailing padding, waiting for actual speech."""
     frame_ms = FRAME_SAMPLES * 1000 / RATE
     # Preserve a softly spoken application name before VAD recognizes the verb.
     pre = deque(maxlen=math.ceil(700 / frame_ms))
     max_frames = math.ceil(max_seconds * 1000 / frame_ms)
-    start_frames = math.ceil(6000 / frame_ms)
+    start_frames = math.ceil(start_ms / frame_ms)
     end_frames = math.ceil(end_ms / frame_ms)
     tail_frames = math.ceil(200 / frame_ms)
     active = 0
+    voiced = 0
     quiet = 0
     recorded: list[Audio] = []
     for index, frame in enumerate(frames):
@@ -73,15 +75,18 @@ def capture_speech(
             pre.append(samples)
             active = active + 1 if probability >= 0.5 else 0
             if active >= 2:
+                voiced = active
                 recorded.extend(pre)
             elif not wait_indefinitely and index >= min(start_frames, max_frames):
                 break
             continue
         recorded.append(samples)
+        if probability >= 0.5:
+            voiced += 1
         quiet = quiet + 1 if probability < 0.35 else 0
         if quiet >= end_frames:
             trim = max(0, quiet - tail_frames)
             if trim:
                 recorded = recorded[:-trim]
             break
-    return np.concatenate(recorded) if recorded else None
+    return np.concatenate(recorded) if recorded and voiced >= 4 else None

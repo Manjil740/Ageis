@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal, InvalidOperation, DivisionByZero
 from difflib import SequenceMatcher
 from hashlib import sha256
+from pathlib import Path
 import json
 import operator
+import platform
 import re
 import threading
 from typing import Callable
 
+from forge import __version__
 from forge.desktop import Application, NativeDesktop, browser_request, installed_apps, normalize, open_visible
 from forge.errors import ForgeError, LLMConnectionError, LLMHTTPError, LLMError
 from forge.i18n import tr
 from forge.languages import LANGUAGES, aliases_for_app, canonical_app_name, compound_request, conversation_code, local_app_query, clean_text, spoken_command
 from forge.llm.jsonmode import parse_json
 from forge.llm.ollama import OllamaProvider
+from forge.llm.openai_compat import OpenAICompatibleProvider
 from forge.llm.router import TaskType
 from forge.privilege import Update, flatpak_updates, update_request
 from forge.research import ResearchResult, Researcher
@@ -39,6 +44,27 @@ _QUESTION = re.compile(r"^(?:what|who|where|when|which|why|how|is|are|can|could|
 _FRESH = re.compile(r"\b(?:latest|current|today|right now|weather|breaking news|live price|hoy|actual|clima|aujourd'hui|météo|oggi|meteo)\b|आज|अहिले|मौसम|हावापानी|नयाँ समाचार|अभी|ताज़ा|今天|现在|天气|最新", re.I)
 _FACTUAL = re.compile(r"राजधानी|कुन देश|कहिले|कहाँ|को हो|कसको|कति जन|के हो|राजधानी|कब|कहाँ|कौन|क्या है|首都|什么|谁|何时|哪里|\b(?:cuál|cuándo|dónde|quién|capitale|quand|qui|où|qual è|quando|dove)\b", re.I)
 _ARITHMETIC = re.compile(r"(?:what\s+is\s+|calculate\s+)?([+-]?\d{1,18}(?:\.\d{1,12})?)\s*(\+|-|\*|/|×|÷|plus|minus|times|multiplied by|divided by)\s*([+-]?\d{1,18}(?:\.\d{1,12})?)\s*[?]?", re.I)
+
+
+# The planner is entered only for an explicit request to produce or change work.
+_PROJECT = re.compile(r"^(?:(?:please|can you|could you|would you|will you|i want you to|i need you to)\s+)*(?:build|create|make|write|generate|develop|implement|design|debug|fix|refactor|test|inspect|analyze|organize|rename|move|copy|delete|run|install|set up|work on)\s+\S+", re.I)
+_SETTINGS = re.compile(r"\b(?:customi[sz]e|personali[sz]e|configure|settings|preferences|change (?:your|how you|the way you)|(?:make|want) (?:some )?changes to you)\b", re.I)
+_SLEEP = {"bye", "goodbye", "good bye", "see you", "see you later", "go to sleep", "go back to sleep", "stand by", "standby", "that's all", "thats all", "talk later"}
+
+def sleep_request(text: str) -> bool:
+    return re.sub(r"(?:^forge[, ]+|[, ]+forge$)", "", text.casefold().strip(" .!?")) in _SLEEP
+
+
+def greeting(config, *, startup: bool = False, now: datetime | None = None) -> str:
+    name = config.user_name.strip()
+    address = f", {name}" if name else ""
+    if not startup:
+        return f"Hey{address}! How can I help?"
+    hour = (now or datetime.now()).hour
+    period = "morning" if hour < 12 else "afternoon" if hour < 18 else "evening"
+    honorific = {"male": "sir", "female": "ma'am"}.get(config.user_gender, "")
+    salutation = f", {honorific}" if honorific else ""
+    return f"Hey {name}, good {period}{salutation}. It's nice to see you." if name else f"Good {period}{salutation}. It's nice to see you."
 
 
 def arithmetic_answer(text: str) -> str | None:
@@ -83,6 +109,7 @@ class Assistant:
         self, service: PlanService, *, graphical: bool = True,
         consent: Callable[[ConsentRequest], bool] | None = None,
         choose_application: Callable[[list[Application]], Application | None] | None = None,
+        open_settings: Callable[[], None] | None = None,
     ) -> None:
         self.service = service
         self.graphical = graphical
@@ -100,6 +127,9 @@ class Assistant:
         self._update_worker: threading.Thread | None = None
         self.authorization_pending = False
         self.choose_application = choose_application
+        self.open_settings = open_settings
+        self.conversation: list[dict[str, str]] = []
+        self.runtime_muted: Callable[[], bool] | None = None
 
     def set_language(self, detected: str | None = None, text: str = "") -> str:
         config = self.service.config
@@ -298,9 +328,70 @@ class Assistant:
         self.last_research = self.researcher.research(question, deep=deep, transparent=transparent or getattr(self, "transparent_research", False), source_urls=source_urls)
         return self.last_research.answer
 
+    def _self_description(self) -> str:
+        config = self.service.config
+        capabilities = ["have conversations", "answer questions", "plan and build projects"]
+        if config.desktop_control:
+            capabilities.append("operate installed desktop applications")
+        if config.research_enabled:
+            capabilities.append("research online with permission")
+        if config.app_download_enabled:
+            capabilities.append("find and download trusted applications with permission")
+        return f"I am Forge, your local personal assistant. I can {', '.join(capabilities[:-1])}, and {capabilities[-1]}."
+
+    def _self_answer(self, text: str) -> str | None:
+        config = self.service.config
+        question = text.casefold().strip(" .!?")
+        if question in {"what is my name", "what's my name", "do you know my name", "who am i"}:
+            return f"You asked me to call you {config.user_name}." if config.user_name else "You haven't set a name in my personalization settings yet."
+        if question in {"are you self aware", "are you self-aware", "do you know yourself", "what do you know about yourself", "do you know what you are"}:
+            return "I know my configured models, voice, enabled capabilities, and conversation state. You can ask me about any of those."
+        identity = bool(re.search(r"\b(?:you|your|yourself|forge)\b", question))
+        if question in {"what is forge", "what is your purpose", "what are you for", "who is forge", "who are you", "what are you", "introduce yourself", "tell me about yourself", "tell me about forge", "what do you do", "what can you do", "what are your capabilities", "what can forge do"} or (
+            identity and re.search(r"\b(?:your (?:capabilities|features)|forge(?:'s)? (?:capabilities|features)|what can (?:you|forge) do|what are you capable of)\b", question)
+        ):
+            return self._self_description()
+        if not identity or re.match(r"^" + _POLITE + r"(?:research|search|look up|download|open|launch|build|create|write|install|run|delete)\b", question, re.I):
+            return None
+        if re.search(r"\b(?:your version|version of forge|what version (?:are|is|do)|which version)\b", question):
+            return f"I am Forge version {__version__}, running on {platform.system()}."
+        if re.search(r"\b(?:what (?:os|operating system|platform) (?:are|do|is)|where (?:are you|is forge) (?:installed|running))\b", question):
+            return f"I am running on {platform.system()}. My source is installed at {Path(__file__).resolve().parents[1]}." if "installed" in question else f"I am running on {platform.system()}."
+        if re.search(r"\b(?:model|models|llm|brain|backend)\b", question) and re.search(r"\b(?:what|which|using|use|run|power|powered)\b", question):
+            chat = config.model_chat or config.model_fast
+            if chat == config.model_plan == config.model_fast:
+                return f"I use {chat} for conversation and projects through {config.llm_provider}."
+            if config.model_plan == config.model_fast:
+                return f"I use {chat} for conversation and {config.model_plan} for projects through {config.llm_provider}."
+            return f"I use {chat} for conversation, {config.model_plan} for planning, and {config.model_fast} for fast tasks through {config.llm_provider}."
+        if re.search(r"\b(?:your (?:voice|speaker|speech)|(?:what|which) (?:voice|speaker) (?:do|are|does|is)|how (?:do|does) (?:you|forge) sound)\b", question):
+            engine = "Kokoro, with Piper available as a fallback" if config.voice_tts_engine == "auto" else config.voice_tts_engine.capitalize()
+            return f"My configured voice is {config.voice_name}, using {engine}. My speaking speed is {config.voice_speed_percent} percent. You can hear or change it in Settings."
+        if re.search(r"\b(?:wake (?:word|phrase)|call word|activate|wake you|wake up)\b", question):
+            if config.voice_wake_word:
+                return f"My wake phrase is {config.voice_wake_phrase}. You can also open my control panel from the application menu."
+            return "Wake listening is disabled in my settings. You can use the Speak button or type a request in my control panel."
+        if re.search(r"\b(?:are you listening|do you listen|always listening|your microphone|record (?:my|our) (?:voice|speech|audio)|do you record|your recording)\b", question):
+            muted = self.runtime_muted() if self.runtime_muted is not None else config.voice_microphone_muted
+            state = "My microphone is muted." if muted else "Wake listening is enabled." if config.voice_wake_word else "Wake listening is disabled."
+            return state + " I process wake speech locally in memory and listen for follow-up requests after activation. I discard raw microphone recordings."
+        if re.search(r"\b(?:your (?:memory|data|privacy)|how do you (?:store|remember|save)|where do you (?:store|save)|work offline|are you offline|are you online|do you (?:use|need) (?:the )?internet|can you (?:access|browse) (?:the )?(?:internet|web)|connected to (?:the )?internet)\b", question):
+            if "memory" in question or "data" in question or re.search(r"\b(?:store|save|remember)\b", question):
+                return "I keep my learned facts, project history and settings in local files. You can review or forget stored facts in Settings. I do not keep raw microphone recordings."
+            if config.llm_provider == "ollama" and config.llm_url.rstrip("/") in {"http://localhost:11434", "http://127.0.0.1:11434"}:
+                return "My language models, speech recognition and voice work locally once downloaded. I ask before accessing the internet for research or application downloads."
+            return "My speech recognition and voice run locally. My language model uses the endpoint you configured. I ask before accessing the internet for research or application downloads."
+        if re.search(r"\b(?:how (?:do|does) (?:you|forge) work|how (?:are|is) (?:you|forge) built|how do you think)\b", question):
+            return "I recognize speech using local Whisper, route ordinary conversation to my language model, and use my project planner for explicit work requests. I speak using an offline neural voice and ask for authorization before consequential actions."
+        if re.search(r"\b(?:your name|what are you called|what do i call you)\b", question):
+            return "My name is Forge."
+        if question in {"who made you", "who created you", "who built you"}:
+            return "Forge is the local assistant project you are developing. I run the installed Forge source code with your configured Ollama and speech models."
+        return None
+
     def _question(self, question: str) -> str:
         self.last_question = question
-        if _FRESH.search(question):
+        if _FRESH.search(question) and _QUESTION.search(question):
             return self._research(question)
         # Previously corroborated evidence for this exact historical question
         # can be returned without starting embeddings, inference or a new search.
@@ -318,29 +409,61 @@ class Assistant:
         except ForgeError:
             pass
         try:
-            facts = self.service.memory.search(question, timeout=2.0)
-            context = [{"key": hit.fact.key, "value": hit.fact.value} for hit in facts.hits]
+            facts = self.service.memory.search(question, timeout=2.0) if re.search(r"\b(?:remember|recall|my name|my preferences|my project|previous project)\b", question, re.I) else None
+            context = [{"key": hit.fact.key, "value": hit.fact.value} for hit in facts.hits] if facts else []
         except ForgeError:
             context = []
         provider = self.service.router.provider_for(TaskType.THINK)
+        config = self.service.config
+        if config.model_chat and isinstance(provider, (OllamaProvider, OpenAICompatibleProvider)):
+            provider = replace(provider, model=config.model_chat)
         if isinstance(provider, OllamaProvider):
             compact = any(marker in provider.model.casefold() for marker in (":0.5b", ":1b", ":1.5b"))
             if compact and self.language != "en" and _FACTUAL.search(question):
                 # Very small models can sound fluent despite inventing facts in
                 # underrepresented languages. Require evidence for factual queries.
                 return self._research(question)
-            provider = replace(provider, timeout=min(provider.timeout, 30))
+            provider = replace(provider, timeout=min(provider.timeout, 45), temperature=.3,
+                               context_tokens=min(provider.context_tokens or 1536, 1536))
         try:
-            response = parse_json(provider.complete(
-                "Answer an ordinary question locally. Return JSON with answer (string) and needs_research (boolean). "
-                "Set needs_research true if the answer is uncertain, requires fresh information or lacks reliable context. "
-                "Never invent sources or claim to have accessed the internet. "
-                f"Write the answer in {LANGUAGES[self.language].name} ({LANGUAGES[self.language].native}). Preserve exact technical names and code.",
-                json.dumps({"question": question, "remembered_facts": context}, ensure_ascii=False),
-                json_mode=True, max_tokens=256,
-            ))
+            if isinstance(provider, (OllamaProvider, OpenAICompatibleProvider)):
+                system = ("You are Forge, a friendly personal assistant. Reply directly in one to three helpful sentences. "
+                          "If a factual answer needs information you lack, reply NEED_RESEARCH. "
+                          "For conversation or advice, answer naturally. Never claim to have performed actions. "
+                          f"Language: {LANGUAGES[self.language].name}. Style: {config.assistant_style[:200]}.")
+                system += f" You use {config.llm_provider}. Your chat model is {config.model_chat or config.model_fast}; your project model is {config.model_plan}. Only describe capabilities you actually have."
+                if re.search(r"\b(?:you|your|yourself|forge)\b", question, re.I):
+                    system += " " + self._self_description()
+                if config.user_name:
+                    system += f" The user's name is {config.user_name}."
+                if config.assistant_rules:
+                    system += f" Conversation preferences: {config.assistant_rules[:1000]}"
+                recent = "\n".join(f"{key}: {value[:400]}" for turn in self.conversation[-4:] for key,value in turn.items())
+                context_text = f"Relevant facts: {json.dumps(context, ensure_ascii=False)[:700]}\n" if context else ""
+                history = f"Recent conversation:\n{recent}\n" if recent else ""
+                raw = provider.complete(system, f"{context_text}{history}User: {question}", max_tokens=72).strip()
+                response = {"answer": raw, "needs_research": not raw or raw.upper().strip(" .!?") == "NEED_RESEARCH"}
+            else:
+                response = parse_json(provider.complete(
+                    "You are Forge, a friendly local personal assistant. Respond conversationally, thoughtfully and directly. "
+                    "Use the recent turns to understand follow-up requests. Never claim to perform an action. "
+                    "Use needs_research only for factual or current information you cannot answer reliably, never for small talk, advice, or conversation. "
+                    "Return JSON with answer (string) and needs_research (boolean). "
+                    "Set needs_research true if the answer is uncertain, requires fresh information or lacks reliable context. "
+                    "Never invent sources or claim to have accessed the internet. "
+                    f"Write the answer in {LANGUAGES[self.language].name} ({LANGUAGES[self.language].native}). Preserve exact technical names and code.",
+                    json.dumps({"question": question, "remembered_facts": context, "recent_conversation": self.conversation[-6:],
+                                "name": self.service.config.user_name, "speaking_style": self.service.config.assistant_style,
+                                "conversation_preferences": self.service.config.assistant_rules}, ensure_ascii=False),
+                    json_mode=True, max_tokens=256,
+                ))
             if isinstance(response, dict) and response.get("needs_research") is False and isinstance(response.get("answer"), str) and response["answer"].strip():
-                return response["answer"]
+                answer = response["answer"].strip()
+                if re.search(r"\b(?:rough|bad|hard|difficult) day\b|\b(?:feel|feeling) (?:sad|tired|stressed)\b", question, re.I) and re.search(r"\b(?:can't|cannot|can not) (?:assist|help)\b", answer, re.I):
+                    answer = "That sounds like a tough day. Would you like to talk about what happened or take a moment to unwind?"
+                self.conversation.extend([{"user": question[:1200]}, {"forge": answer[:1200]}])
+                self.conversation = self.conversation[-12:]
+                return answer
         except LLMConnectionError:
             return "The configured AI model is unavailable or still starting. Check the model connection in Settings and retry."
         except LLMHTTPError as exc:
@@ -348,7 +471,9 @@ class Assistant:
                 return "The selected AI model could not be found. Prepare it in Settings and retry."
         except (LLMError, ValueError):
             pass
-        return self._research(question)
+        if _QUESTION.search(question) and not re.match(r"^(?:how (?:are|do) you|can we|would you|do you (?:like|think|feel)|can you (?:suggest|recommend|help|tell me a joke)|what do you think)\b", question, re.I):
+            return self._research(question)
+        return "Could you tell me a little more about what you mean?"
 
     def _updates(self, text: str) -> str:
         updates = flatpak_updates(self.consent, online=True)
@@ -367,12 +492,28 @@ class Assistant:
     def route(self, text: str) -> str | None:
         """Return a direct response, or None to dispatch a full project goal."""
         text = text.strip()
-        lower = text.casefold().strip(" .?!")
+        lower = re.sub(r"(?:^forge[, ]+|[, ]+forge$)", "", text.casefold().strip(" .?!"))
         self.set_language(text=text)
         if self.authorization_pending:
             if self.finish_authorization(text):
                 return tr(self.language, "Desktop and voice interaction resumed.")
             return tr(self.language, "Forge is paused while you control authentication. Close the trusted prompt, then type 'authorization complete' or 'cancel authorization'.")
+        if sleep_request(text):
+            name = self.service.config.user_name
+            return f"See you later{', ' + name if name else ''}. Just call me whenever you need me."
+        if lower in {"hey", "hi", "hello", "hey there", "hi there", "hello there", "good morning", "good afternoon", "good evening"}:
+            return greeting(self.service.config)
+        if lower in {"how are you", "how are you doing", "how's it going", "hows it going", "what's up", "whats up"}:
+            return "I'm doing well, thanks for asking! How's your day going?"
+        if lower in {"thanks", "thank you", "thanks forge", "thank you forge"}:
+            return "You're welcome!"
+        if _SETTINGS.search(text) and (re.search(r"\b(?:open|show|change|customi[sz]e|personali[sz]e|configure|make|want|like|adjust)\b", text, re.I) or lower in {"settings", "preferences"}):
+            if self.open_settings is not None:
+                self.open_settings()
+                return "Of course. I've opened your settings so you can make changes."
+            return "Open Forge Settings to personalize my voice, behavior and preferences."
+        if (self_answer := self._self_answer(text)) is not None:
+            return self_answer
         if self.language == "en" and (answer := arithmetic_answer(text)) is not None:
             return answer
         if clean_text(text) in {"close work apps", "close the work apps", "close apps you opened", "close forge opened windows", "काम सकियो बन्द गर"}:
@@ -422,6 +563,6 @@ class Assistant:
         local_prefix = re.match(r"^(?:研究|搜索|investiga(?:r)?|busca(?:r)?|recherche|cherche|ricerca|cerca)\s*(.+)$", text, re.I)
         if local_prefix:
             return self._research(local_prefix.group(1).strip(), transparent=transparent)
-        if _QUESTION.search(text) or text.endswith(("?", "？")) or re.search(r"(?:के हो|कसरी|किन|कति|कहिले|कुन|बताउनुहोस्|क्या|क्यों|कैसे|कब|多少|什么|为什么|怎么|cómo|qué|cuándo|dónde|comment|pourquoi|quand|come|perché|quando)", text, re.I):
-            return self._question(text)
-        return None
+        if _PROJECT.match(text) and not re.search(r"\b(?:a joke|me laugh|me feel|a suggestion|a recommendation|me a story|a poem|a story)\b", text, re.I):
+            return None
+        return self._question(text)

@@ -519,7 +519,7 @@ def install_forge(
     background = bool(options.get("desktop"))
     manifest["desktop_background"] = background
     manifest["features"] = {name: options.get(name) is True for name in ("voice", "desktop", "automation", "wake", "piper", "pull_models", "download_voice", "shortcut", "startup")}
-    for startup, desired in ((False, bool(options.get("shortcut"))), (True, bool(options.get("startup")) and background)):
+    for startup, desired in ((False, bool(options.get("shortcut")) and background), (True, bool(options.get("startup")) and background)):
         _sync_shortcut(root, manifest, startup=startup, desired=desired, background=background)
     manifest["status"] = "installed"
     write_json(root / MANIFEST, manifest)
@@ -537,7 +537,7 @@ def install_forge(
     if manifest.get("doctor_ok") and options.get("startup") and background:
         try:
             _start_background(root)
-            progress("Forge is ready in the background. Use its tray icon to mute, open settings or quit.")
+            progress("Forge is ready in the background. Open Forge from the application menu for controls, or say your wake phrase.")
         except OSError as exc:
             progress(f"Forge is installed. Start it from the application menu: {exc}")
     return manifest
@@ -560,15 +560,17 @@ def _create_shortcut(root: Path, manifest: JsonObject, *, startup: bool = False,
     python = _python(root)
     if os.name == "nt":
         if background:
+            argument = " --startup" if startup else ""
             windowless = python.with_name("pythonw.exe")
-            content = f'Set shell = CreateObject("WScript.Shell")\nshell.Run """{windowless}"" ""{target}""", 0, False\n'
+            content = f'Set shell = CreateObject("WScript.Shell")\nshell.Run """{windowless}"" ""{target}""{argument}", 0, False\n'
         else:
             content = f'@echo off\n"{python}" "{target}"\n'
     else:
         def desktop_quote(path: Path) -> str:
             return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
         terminal = "false" if background else "true"
-        content = f"[Desktop Entry]\nType=Application\nName=Forge\nExec={desktop_quote(python)} {desktop_quote(target)}\nTerminal={terminal}\nCategories=Utility;\n"
+        argument = " --startup" if startup else ""
+        content = f"[Desktop Entry]\nType=Application\nName=Forge\nExec={desktop_quote(python)} {desktop_quote(target)}{argument}\nTerminal={terminal}\nCategories=Utility;\n"
     previous = manifest.get("shortcuts", {})
     if not isinstance(previous, dict):
         previous = {}
@@ -604,13 +606,13 @@ def _start_background(root: Path) -> None:
     python = _python(root)
     if os.name == "nt":
         python = python.with_name("pythonw.exe")
-    process = subprocess.Popen([str(python), str(root / "forge_launch.py")], cwd=root, stdin=subprocess.DEVNULL,
+    process = subprocess.Popen([str(python), str(root / "forge_launch.py"), "--silent"], cwd=root, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=os.name != "nt", creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-    deadline = time.monotonic() + 3
-    while not (root / ".forge-running").is_file() and process.poll() is None and time.monotonic() < deadline:
+    deadline = time.monotonic() + 15
+    while not (root / ".forge-ready").is_file() and process.poll() is None and time.monotonic() < deadline:
         time.sleep(.1)
-    if process.poll() is not None or not (root / ".forge-running").is_file():
+    if process.poll() is not None or not (root / ".forge-ready").is_file():
         raise OSError("The background launcher did not start. Open Forge from the application menu after checking its prerequisites.")
 
 
@@ -645,7 +647,7 @@ def _stop_managed_launcher(root: Path, progress: Progress) -> None:
         while _launcher_active(root) and time.monotonic() < deadline:
             time.sleep(0.1)
         if _launcher_active(root):
-            raise ConfigError("Forge is still running. Quit Forge from its tray or control panel, close Settings, then retry.")
+            raise ConfigError("Forge is still running. Quit Forge from its control panel, close Settings, then retry.")
 
 
 def _check_sessions(root: Path) -> None:

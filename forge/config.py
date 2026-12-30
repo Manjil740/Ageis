@@ -29,6 +29,7 @@ class Config:
     llm_keep_alive_seconds: int = 60
     model_plan: str = "qwen2.5-coder:0.5b"
     model_fast: str = "qwen2.5-coder:0.5b"
+    model_chat: str = ""
     model_embed: str = "nomic-embed-text"
     data_dir: Path = Path("./data")
     max_steps: int = 40
@@ -47,9 +48,16 @@ class Config:
     interface_language: str = "en"
     interface_theme: str = "system"
     start_with_system: bool = True
+    user_name: str = ""
+    user_gender: str = "unspecified"
+    assistant_style: str = "Friendly, thoughtful and concise"
+    assistant_rules: str = ""
+    startup_greeting: bool = True
     conversation_language: str = "en"
     voice_stt_model: str = "base"
     voice_name: str = "af_heart"
+    voice_speed_percent: int = 106
+    voice_pause_ms: int = 120
     voice_language: str = "en-us"
     voice_threads: int = 2
     voice_max_seconds: int = 30
@@ -228,6 +236,10 @@ def _parse_value(name: str, value: object, base_dir: Path) -> object:
             raise ConfigError(f"{env_name} must be between 1 and 8")
         if name == "voice_wake_threshold" and number > 100:
             raise ConfigError(f"{env_name} must be between 1 and 100")
+        if name == "voice_speed_percent" and not 80 <= number <= 130:
+            raise ConfigError(f"{env_name} must be between 80 and 130")
+        if name == "voice_pause_ms" and not 60 <= number <= 400:
+            raise ConfigError(f"{env_name} must be between 60 and 400")
         if name == "voice_end_silence_ms" and not 250 <= number <= 2500:
             raise ConfigError(f"{env_name} must be between 250 and 2500")
         if name == "voice_beam_size" and number > 5:
@@ -245,6 +257,16 @@ def _parse_value(name: str, value: object, base_dir: Path) -> object:
         raise ConfigError(f"{env_name} must be a string")
     if name in {"ipc_token", "llm_api_key"}:
         return value
+    if name in {"user_name", "assistant_style", "assistant_rules", "model_chat"}:
+        limit = {"user_name": 80, "assistant_style": 240, "assistant_rules": 2000, "model_chat": 200}[name]
+        if len(value) > limit or any(ord(ch) < 32 and ch not in "\n\t" for ch in value):
+            raise ConfigError(f"{env_name} must contain at most {limit} characters")
+        return value.strip()
+    if name == "user_gender":
+        gender = value.strip().casefold()
+        if gender not in {"unspecified", "male", "female", "nonbinary"}:
+            raise ConfigError(f"{env_name} must be unspecified, male, female, or nonbinary")
+        return gender
     if name == "voice_hotwords":
         if len(value) > 200 or any(ord(character) < 32 for character in value):
             raise ConfigError(f"{env_name} must contain at most 200 characters of comma-separated names")

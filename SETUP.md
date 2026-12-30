@@ -4,7 +4,7 @@ Forge uses Ollama locally and keeps the voice and desktop libraries optional. In
 
 ## 1. Install Forge
 
-For a guided installation, use `python3 install.py` on Linux or `py -3 install.py` on Windows. Keep the default starter profile or customize the location, models, voice, audio devices, features and privacy preferences. The default wake phrase is **Forge** and the installer enables desktop background startup. Use the tray icon to open Settings, type a request, mute or unmute the microphone, or quit. The wizard reuses installed Ollama assets and directs you to the official Ollama installer when required. The following steps describe a manual installation for development.
+For a guided installation, use `python3 install.py` on Linux or `py -3 install.py` on Windows. Keep the default starter profile or customize the location, models, voice, audio devices, features and privacy preferences. The default wake phrase is **Forge** and the installer enables desktop background startup. During setup, select background wake listening, name, optional gender, speaking style and greeting. Click **Preview selected voice** to hear the chosen voice before installation, then adjust its speed and sentence pauses if needed. Ask Forge about itself, its current model, voice, wake phrase and enabled capabilities. The sign-in assistant runs hidden without a terminal or application shortcut. Say “Forge” or “Hey Forge”, speak naturally, and say “bye” to return it to standby. Open Forge from the application menu for controls, or say “Forge, open settings” to personalize it. The wizard reuses installed Ollama assets and directs you to the official Ollama installer when required. The following steps describe a manual installation for development.
 
 ### Windows (PowerShell)
 
@@ -150,7 +150,7 @@ forge doctor --voice --wake
 forge background
 ~~~
 
-Say “Forge” followed by your request or wait for the listening bubble. Review the transcription before authorizing the action. The tray microphone control pauses wake listening, and `forge voice --no-wake-word` enables push-to-talk for terminal sessions. Standby audio is processed locally without saving it.
+Say “Forge” followed by your request or wait for the listening bubble. Forge answers routine requests immediately. For consequential actions or uncertain app names, it asks a spoken yes/no question. Say “bye” to return to standby. The control-panel microphone button pauses wake listening, and `forge voice --no-wake-word` enables push-to-talk for optional terminal sessions. Standby audio is processed locally without saving it.
 
 To prepare the optional Piper fallback voice:
 

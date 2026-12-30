@@ -77,6 +77,7 @@ def settings_fields(config: Config) -> list[JsonObject]:
     values = serializable_config(config, redact=True)
     choices = {
         "llm_provider": ["ollama", "openai_compat"],
+        "user_gender": ["unspecified", "male", "female", "nonbinary"],
         "interface_theme": ["system", "light", "dark"],
         "voice_stt_model": ["tiny", "tiny.en", "base", "base.en", "small", "small.en"],
         "voice_tts_engine": ["auto", "kokoro", "piper"],
@@ -87,8 +88,8 @@ def settings_fields(config: Config) -> list[JsonObject]:
         "voice_language": ["auto", "en-us", "en-gb", "hi", "cmn", "es", "fr-fr", "it", "ne"],
     }
     labels = {
-        "model_plan": "Planning model", "model_fast": "Fast response model", "model_embed": "Memory model",
-        "voice_name": "Kokoro voice", "voice_stt_model": "Speech recognition model",
+        "model_plan": "Planning model", "model_fast": "Fast task model", "model_chat": "Conversation model (blank uses fast task model)", "model_embed": "Memory model",
+        "voice_name": "Kokoro voice", "voice_speed_percent": "Speaking speed (%)", "voice_pause_ms": "Sentence pause (ms)", "voice_stt_model": "Speech recognition model",
         "voice_stt_language": "Recognition language",
         "voice_nepali_recognizer": "Nepali speech recognizer",
         "voice_hotwords": "Additional recognition vocabulary (comma-separated)",
@@ -100,7 +101,10 @@ def settings_fields(config: Config) -> list[JsonObject]:
         "interface_theme": "Appearance",
         "start_with_system": "Launch Forge when you sign in",
         "voice_wake_phrase": "Wake phrase",
-        "voice_wake_word": "Enable wake listening",
+        "voice_wake_word": "Listen for my wake phrase while Forge is in the background",
+        "user_name": "Your name or nickname", "user_gender": "Gender (optional, for greetings)",
+        "assistant_style": "How Forge should speak to you", "assistant_rules": "Personal conversation preferences",
+        "startup_greeting": "Greet me when I sign in",
         "voice_microphone_muted": "Microphone muted on startup",
         "app_download_enabled": "Offer trusted application downloads",
         "update_checks": "Check cached application updates in the background",
@@ -109,7 +113,8 @@ def settings_fields(config: Config) -> list[JsonObject]:
     result: list[JsonObject] = []
     for key, value in values.items():
         group = (
-            "Appearance" if key in {"interface_theme", "start_with_system"}
+            "Personalization" if key in {"user_name", "user_gender", "assistant_style", "assistant_rules", "startup_greeting"}
+            else "Appearance" if key in {"interface_theme", "start_with_system"}
             else "Languages" if key in {"interface_language", "conversation_language"}
             else "Models and resources" if key.startswith(("llm_", "model_", "ollama_", "max_", "step_", "result_"))
             else "Voice and audio" if key.startswith("voice_")
@@ -120,7 +125,7 @@ def settings_fields(config: Config) -> list[JsonObject]:
             "key": key, "label": labels.get(key, key.replace("_", " ").capitalize()),
             "group": group, "value": value, "choices": choices.get(key, []),
             "type": "password" if key in SECRET_FIELDS else "checkbox" if type(value) is bool
-            else "number" if type(value) is int else "text",
+            else "number" if type(value) is int else "textarea" if key == "assistant_rules" else "text",
             "configured": bool(getattr(config, key)) if key in SECRET_FIELDS else False,
             "locked": "FORGE_" + key.upper() in os.environ,
         })

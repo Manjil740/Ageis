@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 import importlib
+import inspect
 import logging
 import os
 import re
@@ -80,9 +81,54 @@ def utterances(text: str, *, max_chars: int = 160) -> list[str]:
     if not normalized:
         return []
     result: list[str] = []
+    pending = ""
     for sentence in re.split(r"(?<=[.!?])\s+|(?<=[।॥。！？])\s*", normalized):
-        result.extend(textwrap.wrap(sentence, width=max_chars, break_long_words=True, break_on_hyphens=False))
+        if not sentence:
+            continue
+        if len(sentence) > max_chars:
+            if pending:
+                result.append(pending)
+                pending = ""
+            parts = textwrap.wrap(sentence, width=max_chars, break_long_words=True, break_on_hyphens=False)
+            result.extend(parts)
+        elif pending and len(pending) + len(sentence) + 1 > max_chars:
+            result.append(pending)
+            pending = sentence
+        else:
+            pending = f"{pending} {sentence}".strip()
+    if pending:
+        result.append(pending)
     return result
+
+
+def compact_speech_pauses(samples: Audio, rate: int, pause_ms: int = 120) -> Audio:
+    """Shorten sustained near-silence while retaining quiet phonemes and natural pauses."""
+    frame = max(1, rate // 100)
+    count = samples.size // frame
+    if count < 8:
+        return samples
+    levels = np.sqrt(np.mean(samples[:count * frame].reshape(count, frame) ** 2, axis=1))
+    threshold = min(.004, max(.001, float(np.max(np.abs(samples))) * .008))
+    quiet = levels < threshold
+    if np.all(quiet) or not np.any(quiet):
+        return samples
+    boundaries = np.flatnonzero(np.diff(np.r_[False, quiet, False]))
+    keep = np.ones(samples.size, dtype=bool)
+    for begin, end in boundaries.reshape(-1, 2):
+        first, last = int(begin * frame), int(end * frame)
+        if begin == 0:
+            if end - begin >= 10:
+                keep[:max(0, last - rate * 40 // 1000)] = False
+        elif end == count:
+            if end - begin >= 10:
+                keep[min(samples.size, first + rate * 60 // 1000):] = False
+        else:
+            allowed = rate * (pause_ms + 100) // 1000
+            if last - first > allowed + rate * 40 // 1000:
+                left = first + allowed // 2
+                right = last - (allowed - allowed // 2)
+                keep[left:right] = False
+    return samples[keep] if not np.all(keep) else samples
 
 
 def capture_audio(
@@ -102,7 +148,7 @@ def capture_audio(
         recorded.append(samples)
         level = audio_level(samples)
         if index % 2 == 0:
-            publish(VoiceUpdate(VoiceState.LISTENING, "Speak your goal", level))
+            publish(VoiceUpdate(VoiceState.LISTENING, "I'm listening", level))
         if level >= 0.075:
             speaking = True
             active_blocks += 1
@@ -134,6 +180,7 @@ class LocalVoice:
         self.hotwords: str | None = None
         self.last_recognition: dict[str, Any] = {}
         self._capture_confirmed = False
+        self.start_wait_seconds = 6
         self.language = conversation_code(config.conversation_language, fallback=config.interface_language)
         self._piper_language = self.language
 
@@ -255,7 +302,7 @@ class LocalVoice:
             with sound.InputStream(
                 samplerate=rate, channels=1, dtype="float32", blocksize=frames, **self._device_args(device),
             ) as stream:
-                self.publish(VoiceUpdate(VoiceState.LISTENING, "Speak your goal"))
+                self.publish(VoiceUpdate(VoiceState.LISTENING, "I'm listening"))
 
                 def blocks() -> Iterable[Audio]:
                     for _ in range(max_blocks):
@@ -268,8 +315,8 @@ class LocalVoice:
 
                 recording = capture_speech(
                     blocks(), detector, end_ms=self.config.voice_end_silence_ms,
-                    max_seconds=self.config.voice_max_seconds,
-                    on_frame=lambda samples: self.publish(VoiceUpdate(VoiceState.LISTENING, "Speak your goal", audio_level(samples))),
+                    max_seconds=self.config.voice_max_seconds, start_ms=self.start_wait_seconds * 1000,
+                    on_frame=lambda samples: self.publish(VoiceUpdate(VoiceState.LISTENING, "I'm listening", audio_level(samples))),
                 )
                 if cancel is not None and cancel():
                     return None
@@ -498,7 +545,7 @@ class LocalVoice:
             repeated = repeated_utterance(text)
             if nepali_primary is None and (not text or confidence(first) < -.8 or repeated) and .35 <= first["speech_seconds"] <= 8 and samples.size <= _SAMPLE_RATE * 10:
                 self.publish(VoiceUpdate(VoiceState.TRANSCRIBING, "Checking unclear speech…"))
-                retry = decode(max(3, self.config.voice_beam_size), None if hints else ("Open, launch, start" if recognition_code(self.config) == "en" else None), True)
+                retry = decode(max(3, self.config.voice_beam_size), None, True)
                 second = dict(self.last_recognition)
                 if retry and not repeated_utterance(retry) and (not text or repeated or confidence(second) > confidence(first)):
                     alternative, text = text, retry
@@ -550,18 +597,19 @@ class LocalVoice:
             except Exception as exc:
                 raise VoiceError(f"Cannot load Piper; install the [piper] extra: {exc}") from exc
         try:
-            if self.language == "ne":
-                try:
-                    from piper_tts import SynthesisConfig
-                except ImportError:
-                    from piper import SynthesisConfig
-                chunks = list(self._piper.synthesize(text, syn_config=SynthesisConfig(speaker_id=self.config.voice_nepali_speaker)))
-            else:
-                chunks = list(self._piper.synthesize(text))
+            try:
+                from piper_tts import SynthesisConfig
+            except ImportError:
+                from piper import SynthesisConfig
+            settings = SynthesisConfig(speaker_id=self.config.voice_nepali_speaker if self.language == "ne" else None,
+                                       length_scale=100 / self.config.voice_speed_percent,
+                                       sentence_silence=self.config.voice_pause_ms / 1000)
+            chunks = list(self._piper.synthesize(text, syn_config=settings))
             if not chunks or any(chunk.sample_rate != chunks[0].sample_rate for chunk in chunks):
                 raise VoiceError("Piper returned no audio or inconsistent sample rates")
             samples = np.concatenate([chunk.audio_float_array for chunk in chunks])
-            return self._validated_audio(samples, chunks[0].sample_rate)
+            audio, rate = self._validated_audio(samples, chunks[0].sample_rate)
+            return compact_speech_pauses(audio, rate, self.config.voice_pause_ms), rate
         except Exception as exc:
             if isinstance(exc, VoiceError):
                 raise
@@ -589,10 +637,16 @@ class LocalVoice:
             voice = entry.kokoro_voice
         locale = self.config.voice_language if self.language == "en" and self.config.voice_language in {"en-us", "en-gb"} else entry.kokoro_locale
         try:
-            samples, rate = self._tts().create(
-                text, voice=voice, speed=1.0, lang=locale,
-            )
-            return self._validated_audio(samples, rate)
+            create = self._tts().create
+            options = {"voice": voice, "speed": self.config.voice_speed_percent / 100, "lang": locale}
+            supported = inspect.signature(create).parameters
+            if "sentence_pause" in supported:
+                options["sentence_pause"] = self.config.voice_pause_ms / 1000
+            if "clause_pause" in supported:
+                options["clause_pause"] = min(.08, self.config.voice_pause_ms / 2500)
+            samples, rate = create(text, **options)
+            audio, rate = self._validated_audio(samples, rate)
+            return compact_speech_pauses(audio, rate, self.config.voice_pause_ms), rate
         except Exception as exc:
             if self.config.voice_tts_engine == "auto" and self.models.piper_ready(self.language):
                 _logger.warning("Kokoro unavailable; using the installed offline Piper voice: %s", exc)

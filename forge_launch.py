@@ -15,14 +15,17 @@ from forge.errors import LockTimeoutError
 
 def main() -> int:
     root = Path(__file__).resolve().parent
+    startup = "--startup" in sys.argv[1:]
+    silent = "--silent" in sys.argv[1:] or startup
     marker = root / ".forge-running"
     stop = root / ".forge-stop"
     show = root / ".forge-show"
+    ready = root / ".forge-ready"
     try:
         lock = FileLock(root / ".forge-running.lock", timeout=0)
         lock.__enter__()
     except LockTimeoutError:
-        if not show.is_symlink():
+        if not silent and not show.is_symlink():
             try:
                 show.touch(exist_ok=True)
             except OSError:
@@ -31,17 +34,32 @@ def main() -> int:
     try:
         marker.write_text(str(os.getpid()), encoding="utf-8")
         stop.unlink(missing_ok=True)
+        ready.unlink(missing_ok=True)
         background = find_spec("PySide6") is not None
         manifest = root / ".forge-install.json"
         if manifest.is_file():
             metadata = read_json(manifest)
             if isinstance(metadata, dict) and type(metadata.get("desktop_background")) is bool:
                 background = metadata["desktop_background"]
-        process = subprocess.Popen([sys.executable, "-m", "main", "background" if background else "assistant"], cwd=root,
-                                   stdin=subprocess.DEVNULL if background else None,
-                                   stdout=subprocess.DEVNULL if background else None,
-                                   stderr=subprocess.DEVNULL if background else None,
-                                   creationflags=(subprocess.CREATE_NO_WINDOW if background else subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0)
+        environment = os.environ.copy()
+        environment["FORGE_LOGIN_START"] = "1" if startup else "0"
+        environment["FORGE_SILENT_START"] = "1" if silent else "0"
+        if not background and silent:
+            return 1
+        from contextlib import nullcontext
+        if background:
+            from forge.config import load_config
+            logs = load_config(base_dir=root).logs_dir
+            logs.mkdir(parents=True, exist_ok=True)
+            stream = (logs / "launcher.log").open("a", encoding="utf-8")
+        else:
+            stream = nullcontext(None)
+        with stream as error_output:
+            process = subprocess.Popen([sys.executable, "-m", "main", "background" if background else "assistant"], cwd=root, env=environment,
+                                       stdin=subprocess.DEVNULL if background else None,
+                                       stdout=subprocess.DEVNULL if background else None,
+                                       stderr=error_output,
+                                       creationflags=(subprocess.CREATE_NO_WINDOW if background else subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0)
         while process.poll() is None:
             if stop.exists():
                 if background:
@@ -67,6 +85,7 @@ def main() -> int:
         marker.unlink(missing_ok=True)
         stop.unlink(missing_ok=True)
         show.unlink(missing_ok=True)
+        ready.unlink(missing_ok=True)
         lock.__exit__(None, None, None)
 
 
