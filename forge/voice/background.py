@@ -11,7 +11,7 @@ import logging
 import threading
 import time
 
-from forge.assistant import Assistant, app_query, greeting, sleep_request
+from forge.assistant import Assistant, app_query, browser_search_request, explicit_file_request, greeting, sleep_request
 from forge.config import Config, load_config
 from forge.desktop import Application, installed_apps
 from forge.errors import ForgeError
@@ -26,6 +26,8 @@ from forge.voice.wake import wake_command
 from forge.ui.notice import ask
 from forge.shield.consent import ConsentRequest
 
+
+_logger = logging.getLogger(__name__)
 
 def normalize_speech(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", text.casefold()))
@@ -155,6 +157,8 @@ class BackgroundAssistant:
             return
         self.speech_interrupt.clear()
         self.speech_active.set()
+        started = time.monotonic()
+        _logger.info("speech.started characters=%s",len(message))
         try:
             spoken = message[:800]
             voice.speak(spoken, cancel=lambda: self.stop.is_set() or self.speech_interrupt.is_set() or not self.requests.empty())
@@ -164,6 +168,7 @@ class BackgroundAssistant:
             self.stop.wait(.35)
         finally:
             self.speech_active.clear()
+            _logger.info("speech.finished elapsed_ms=%.0f", (time.monotonic()-started)*1000)
 
     def _approval(self, voice: LocalVoice, request: ConsentRequest) -> bool:
         def cancelled() -> bool:
@@ -171,6 +176,7 @@ class BackgroundAssistant:
 
         if cancelled():
             return False
+        _logger.info("approval.requested tool=%s risk=%s",request.tool,request.risk.value)
         if not self._spoken_request or self.muted.is_set() or not voice.models.language_ready("en", self._config.voice_tts_engine):
             return ask(request, theme=self._config.interface_theme, cancel=cancelled)
 
@@ -238,6 +244,7 @@ class BackgroundAssistant:
         titles = {step.id: step.title for step in plan.steps}
 
         def progress(event):
+            _logger.info("project.event name=%s plan=%s step=%s",event.name,plan.id,event.payload.get("step_id",""))
             if event.name == "step.started":
                 title = titles.get(event.payload.get("step_id"), "Working on project…")
                 self.publish(VoiceUpdate(VoiceState.THINKING, title))
@@ -251,6 +258,9 @@ class BackgroundAssistant:
         def consent(request):
             if self.stop.is_set():
                 return False
+            if request.tool == "run_tests" and re.search(r"\b(?:test|tests|testing|pytest)\b", plan.goal, re.I):
+                _logger.info("approval.explicit_test_request plan=%s",plan.id)
+                return True
             self.publish(VoiceUpdate(VoiceState.REVIEWING, f"Waiting for approval: {request.tool}"))
             approved = assistant.consent(request)
             self.publish(VoiceUpdate(VoiceState.THINKING, "Continuing project…" if approved else "Approval declined"))
@@ -283,6 +293,17 @@ class BackgroundAssistant:
             if plan is None:
                 return "There are no unfinished projects to resume."
             return self._run_project(service, assistant, plan, resume=True)
+        app = app_query(request)
+        search = browser_search_request(request)
+        file_action = explicit_file_request(request)
+        if search:
+            _logger.info("request.route browser_search browser=%s query_chars=%s",search[0],len(search[1]))
+        elif file_action:
+            _logger.info("request.route file_action=%s",file_action[0])
+        elif app:
+            _logger.info("request.route app=%s",app)
+        else:
+            _logger.info("request.route conversation_or_project text_chars=%s",len(request))
         response = assistant.route(request)
         if response is not None:
             return response
@@ -411,9 +432,11 @@ class BackgroundAssistant:
                             request = None
                             spoken = True
                         else:
+                            wake_started = time.monotonic()
                             activation = voice.wait_for_wake_word(self._cancel_listening)
                             if activation is None:
                                 continue
+                            _logger.info("wake.detected inline=%s wait_ms=%.0f",bool(activation),(time.monotonic()-wake_started)*1000)
                             active = True
                             request = activation or None
                             spoken = True
@@ -430,7 +453,9 @@ class BackgroundAssistant:
                     if not warmed:
                         voice.prewarm()
                         warmed = True
+                    capture_started = time.monotonic()
                     audio = voice.record(self._cancel_listening)
+                    _logger.info("microphone.capture detected=%s elapsed_ms=%.0f",audio is not None,(time.monotonic()-capture_started)*1000)
                     if audio is None:
                         active = False
                         self.publish(VoiceUpdate(VoiceState.IDLE))
@@ -439,7 +464,9 @@ class BackgroundAssistant:
                     # are recovered only when the first pass actually sounds like an app command.
                     original_hints = getattr(voice, "hotwords", None)
                     voice.hotwords = None
+                    asr_started = time.monotonic()
                     request = voice.transcribe(audio)
+                    _logger.info("recognition.finished text_chars=%s issue=%s elapsed_ms=%.0f",len(request or ""),voice.last_recognition.get("issue","none"),(time.monotonic()-asr_started)*1000)
                     primary_app = app_query(request) if request else None
                     if primary_app and original_hints and not any(app.matches(primary_app) for app in assistant.apps):
                         first = request
@@ -510,6 +537,7 @@ class BackgroundAssistant:
                 voice.release_recognition()
                 self.publish(VoiceUpdate(VoiceState.THINKING, request))
                 self._spoken_request = spoken
+                request_started = time.monotonic()
                 lower = request.casefold().strip(" .!?")
                 if lower in {"mute microphone", "mute yourself", "mute", "stop listening"}:
                     self.set_muted(True)
@@ -527,16 +555,23 @@ class BackgroundAssistant:
                 elif spoken and not self.muted.is_set():
                     active = True
                 self.authorization_pending = assistant.authorization_pending
+                _logger.info("request.finished elapsed_ms=%.0f response_chars=%s",(time.monotonic()-request_started)*1000,len(response))
                 self.notify("Forge", response)
                 self._speak(voice, response)
                 self.publish(VoiceUpdate(VoiceState.IDLE))
             except ForgeError as exc:
+                _logger.warning("request.failed error=%s", exc)
                 self.notify("Forge", str(exc))
                 self.publish(VoiceUpdate(VoiceState.ERROR, str(exc)))
+                try:
+                    self._speak(voice, str(exc))
+                except ForgeError as voice_exc:
+                    _logger.warning("failure_feedback.speech_error=%s",voice_exc)
             finally:
                 self._spoken_request = False
 
     def _voice_error(self, exc: ForgeError) -> None:
+        _logger.warning("microphone.error %s",exc)
         self.publish(VoiceUpdate(VoiceState.ERROR, str(exc)))
         self.notify("Microphone unavailable", str(exc))
         if "overflowed" in str(exc).casefold():

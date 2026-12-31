@@ -6,9 +6,9 @@ import argparse
 from collections.abc import Sequence
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import sys
-from uuid import uuid4
 
 from forge import __version__
 from forge.config import load_config
@@ -162,19 +162,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         ensure_standard_user()
         installed_root = Path(__file__).resolve().parent
         managed_root = installed_root if (installed_root / ".forge-install.json").is_file() else None
+        if managed_root is not None and args.command == "background" and os.environ.get("FORGE_MANAGED_LAUNCH") != "1":
+            # All managed entry points share the same supervisor lock.
+            from forge_launch import main as launch
+            return launch()
         if managed_root is not None:
-            from forge.storage import FileLock, read_json
-            with FileLock(managed_root / ".forge-session-gate.lock", timeout=1):
-                if not (managed_root / ".forge-install.json").is_file() or (managed_root / ".forge-sessions").is_symlink():
-                    raise ForgeError("The managed installation is no longer available")
-                manifest = read_json(managed_root / ".forge-install.json")
-                if not isinstance(manifest, dict):
-                    raise ForgeError("The managed installation manifest is invalid.")
-                if manifest.get("status") != "installed" and args.command not in {"setup", "doctor"}:
-                    raise ForgeError("Forge is being installed or repaired. Finish installation before starting it.")
-                session_path = managed_root / ".forge-sessions" / (uuid4().hex + ".lock")
-                session_lock = FileLock(session_path, timeout=0)
-                session_lock.__enter__()
+            from forge.runtime import acquire_managed_session
+            session_lock, session_path = acquire_managed_session(managed_root, args.command)
         if args.command == "setup":
             return run_setup(args.profile, apply_profile=args.apply_profile, pull=args.pull,
                              voice_models=args.voice_models, wake_models=args.wake_models,
@@ -218,7 +212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.command == "ask":
                 request = args.request
                 if args.source:
-                    print(assistant._research(request, deep=args.deep, transparent=args.transparent, source_urls=args.source))
+                    print(assistant._research(request, deep=args.deep, transparent=args.transparent, source_urls=args.source, authorized_by_request=True))
                     return 0
                 if args.deep or args.transparent:
                     request = ("deep research " if args.deep else "research ") + request + (" in transparent mode" if args.transparent else "")

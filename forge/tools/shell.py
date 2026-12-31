@@ -14,6 +14,7 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from forge.runtime import external_popen, external_run
 from forge.errors import PolicyViolationError, ToolValidationError
 from forge.shield.classifier import (
     Risk, decode_shell_payload, enforce_command_denylist, is_encoded_shell_flag,
@@ -237,7 +238,7 @@ def _kill_process_tree(process: subprocess.Popen[bytes]) -> None:
     if os.name == "nt":
         taskkill = Path(os.environ.get("SystemRoot", "C:\\Windows")) / "System32" / "taskkill.exe"
         try:
-            subprocess.run(
+            external_run(
                 [str(taskkill), "/PID", str(process.pid), "/T", "/F"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=3, check=False, creationflags=subprocess.CREATE_NO_WINDOW,
@@ -283,7 +284,7 @@ def execute_command(context: ToolContext, args: JsonObject) -> ToolResult:
         if timeout <= 0:
             return ToolResult.failure("Wall time expired before command spawn", meta={"code": "timeout"})
 
-    process = subprocess.Popen(
+    process = external_popen(
         unprivileged_argv(argv),
         cwd=cwd,
         stdin=subprocess.DEVNULL,

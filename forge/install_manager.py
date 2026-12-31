@@ -23,6 +23,8 @@ import zipfile
 from urllib.request import Request, build_opener, ProxyHandler
 
 from forge.config import Config, initialize_data, load_config
+from forge.runtime import external_popen, WINDOWS_RUNTIME_DIR
+from forge.windows_runtime import prepare_windows_runtime, remove_windows_runtime, runtime_executable
 from forge.errors import ConfigError, ForgeError, LockTimeoutError
 from forge.settings import merge_values, save_configuration, _atomic_text
 from forge.storage import FileLock, JsonObject, read_json, write_json
@@ -36,6 +38,7 @@ _ROOT_FILES = {"main.py", "install.py", "uninstall.py", "forge_launch.py", "pypr
 _DATA_ENTRIES = {"plans", "memory", "logs", "controls", "voice", "approvals", "research", "notifications", "downloads",
                  "settings.json", "settings.json.lock", ".forge-data.json", "ollama-start.log"}
 Progress = Callable[[str], None]
+INSTALL_CHOICES = ("voice", "desktop", "automation", "wake", "piper", "pull_models", "download_voice", "shortcut", "startup", "windows_executable")
 
 
 def default_install_dir() -> Path:
@@ -313,7 +316,7 @@ def _start_local_ollama(config: Config, progress: Progress, cancel: threading.Ev
     with (config.data_dir / "ollama-start.log").open("a", encoding="utf-8") as log:
         environment = os.environ.copy()
         environment["OLLAMA_HOST"] = "127.0.0.1:11434"
-        process = subprocess.Popen([binary, "serve"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+        process = external_popen([binary, "serve"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                    env=environment, start_new_session=os.name != "nt",
                                    creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0)
     deadline = time.monotonic() + 12
@@ -451,6 +454,17 @@ def install_forge(
     cancel: threading.Event, *, source: Path = SOURCE_ROOT,
 ) -> JsonObject:
     from dataclasses import replace
+    if os.name == "nt":
+        progress("Detected Windows. Preparing the Windows installation.")
+    elif sys.platform.startswith("linux"):
+        progress("Detected Linux. Preparing the Linux installation.")
+    else:
+        raise ConfigError("Managed installation currently supports Windows and Linux. macOS support is coming soon.")
+    requested_executable = options.get("windows_executable") is True
+    windows_executable = requested_executable and os.name == "nt" and options.get("desktop") is True
+    options = {**options, "windows_executable": windows_executable}
+    if requested_executable and os.name != "nt":
+        progress("Windows-only executable listener skipped on this operating system. Continuing with the native installation workflow.")
     config = replace(config, voice_wake_word=bool(options.get("voice") and options.get("wake", config.voice_wake_word)),
                      desktop_close_owned_apps=False, desktop_control=bool(options.get("automation") and config.desktop_control),
                      start_with_system=bool(options.get("desktop") and options.get("startup")))
@@ -476,7 +490,7 @@ def install_forge(
         previously_removed = isinstance(receipt, dict) and receipt.get("version") == 1 and receipt.get("root") == str(root)
         if any(root.iterdir()) and not previously_removed:
             raise ConfigError("Installation directory must be empty or an existing managed Forge installation")
-        if previously_removed and any((root / name).exists() or (root / name).is_symlink() for name in (".venv", ".env", "forge.egg-info")):
+        if previously_removed and any((root / name).exists() or (root / name).is_symlink() for name in (".venv", ".env", "forge.egg-info", WINDOWS_RUNTIME_DIR)):
             raise ConfigError("The previous installation has unmanaged files remaining. Choose another directory.")
         manifest = {"version": 1, "id": uuid4().hex, "root": str(root), "files": [], "status": "installing"}
         if previously_removed:
@@ -489,6 +503,8 @@ def install_forge(
     _ensure_venv(root, progress, cancel, source)
     python = _python(root)
     extras = [name for name in ("voice", "desktop", "automation", "piper") if options.get(name)]
+    if windows_executable:
+        extras.append("windows-executable")
     if config.voice_wake_word and config.voice_wake_phrase.casefold() == "hey jarvis":
         extras.append("wake")
     if "voice" in extras and (config.conversation_language in {"ne", "auto"} or config.voice_tts_engine == "piper") and "piper" not in extras:
@@ -521,9 +537,14 @@ def install_forge(
         if options.get("pull_models"):
             _start_local_ollama(config, progress, cancel)
         _run([str(python), "-m", "main", "setup", *flags], root, progress, cancel)
+    if windows_executable:
+        prepare_windows_runtime(root, python, extras, manifest, progress, cancel, _run)
+    elif os.name == "nt" and manifest.get("owned_windows_runtime") is True:
+        remove_windows_runtime(root, manifest)
     background = bool(options.get("desktop"))
     manifest["desktop_background"] = background
-    manifest["features"] = {name: options.get(name) is True for name in ("voice", "desktop", "automation", "wake", "piper", "pull_models", "download_voice", "shortcut", "startup")}
+    manifest["features"] = {name: options.get(name) is True for name in INSTALL_CHOICES}
+    write_json(root / MANIFEST, manifest)
     for startup, desired in ((False, bool(options.get("shortcut")) and background), (True, bool(options.get("startup")) and background)):
         _sync_shortcut(root, manifest, startup=startup, desired=desired, background=background)
     manifest["status"] = "installed"
@@ -583,15 +604,19 @@ def _owned_shortcut(path: Path, expected: object) -> bool:
         return False
 
 
-def _create_windows_link(path: Path, root: Path, startup: bool) -> str:
+def _create_windows_link(path: Path, root: Path, startup: bool, executable: bool = False) -> str:
     """Create a native Windows shell link without requiring the VBScript engine."""
     powershell = shutil.which("powershell.exe")
     if not powershell:
         raise ConfigError("Windows PowerShell is needed to create the Forge application and sign-in shortcuts.")
-    python = _python(root).with_name("pythonw.exe")
-    if not python.is_file():
-        raise ConfigError("The installed Python environment has no pythonw.exe. Repair the Forge installation.")
-    arguments = subprocess.list2cmdline([str(root / "forge_launch.py"), *(["--startup"] if startup else [])])
+    if executable:
+        target = runtime_executable(root)
+        arguments = subprocess.list2cmdline(["--startup"] if startup else [])
+    else:
+        target = _python(root).with_name("pythonw.exe")
+        arguments = subprocess.list2cmdline([str(root / "forge_launch.py"), *(["--startup"] if startup else [])])
+    if not target.is_file() or target.is_symlink():
+        raise ConfigError("The selected Windows listener executable is missing. Repair the Forge installation.")
     path.parent.mkdir(parents=True, exist_ok=True)
 
     def literal(value: str | Path) -> str:
@@ -603,7 +628,7 @@ def _create_windows_link(path: Path, root: Path, startup: bool) -> str:
             "$ErrorActionPreference = 'Stop'\n"
             "$shell = New-Object -ComObject WScript.Shell\n"
             f"$link = $shell.CreateShortcut({literal(link)})\n"
-            f"$link.TargetPath = {literal(python)}\n"
+            f"$link.TargetPath = {literal(target)}\n"
             f"$link.Arguments = {literal(arguments)}\n"
             f"$link.WorkingDirectory = {literal(root)}\n"
             "$link.Description = 'Forge local personal assistant'\n"
@@ -634,7 +659,9 @@ def _create_shortcut(root: Path, manifest: JsonObject, *, startup: bool = False,
         raise ConfigError("The existing Forge shortcut has been modified; restore or remove it before changing startup.")
 
     if os.name == "nt" and background:
-        content = _create_windows_link(path, root, startup)
+        features = manifest.get("features", {})
+        executable = isinstance(features, dict) and features.get("windows_executable") is True
+        content = _create_windows_link(path, root, startup, executable)
     else:
         target = root / "forge_launch.py"
         python = _python(root)
@@ -679,9 +706,18 @@ def _start_background(root: Path) -> None:
     if _launcher_active(root):
         return
     python = _python(root)
+    command = [str(python), str(root / "forge_launch.py"), "--silent"]
     if os.name == "nt":
-        python = python.with_name("pythonw.exe")
-    process = subprocess.Popen([str(python), str(root / "forge_launch.py"), "--silent"], cwd=root, stdin=subprocess.DEVNULL,
+        manifest = _manifest(root)
+        features = manifest.get("features", {})
+        if isinstance(features, dict) and features.get("windows_executable") is True:
+            exe = runtime_executable(root)
+            if not exe.is_file() or exe.is_symlink():
+                raise OSError("The Windows Forge.exe listener is missing. Repair the installation.")
+            command = [str(exe), "--silent"]
+        else:
+            command[0] = str(python.with_name("pythonw.exe"))
+    process = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=os.name != "nt", creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     deadline = time.monotonic() + 15
@@ -797,6 +833,8 @@ def _uninstall_managed(root: Path, *, delete_data: bool, confirmation: str,
     for relative in manifest["files"]:
         path = _managed_path(root, str(relative))
         path.unlink(missing_ok=True)
+    if os.name == "nt" and manifest.get("owned_windows_runtime") is True:
+        remove_windows_runtime(root, manifest)
     if manifest.get("owned_venv") and (root / ".venv").exists():
         if (root / ".venv").is_symlink():
             (root / ".venv").unlink()

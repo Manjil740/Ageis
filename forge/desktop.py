@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ast
+from difflib import SequenceMatcher
+from hashlib import sha256
 import configparser
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -15,7 +18,9 @@ import sys
 import time
 import unicodedata
 from typing import Protocol
+from urllib.parse import urlencode
 
+from forge.runtime import external_run
 from forge.config import Config
 from forge.errors import ForgeError, LockTimeoutError
 from forge.i18n import tr
@@ -24,6 +29,7 @@ from forge.shield.process import ensure_standard_user
 from forge.storage import FileLock
 
 
+_logger = logging.getLogger(__name__)
 _BROWSER_NAMES = ("firefox", "brave", "microsoft edge", "edge", "chromium", "google chrome", "chrome", "opera", "vivaldi", "web browser", "browser")
 
 
@@ -76,7 +82,7 @@ def installed_apps() -> list[Application]:
         powershell = shutil.which("powershell.exe")
         if powershell:
             try:
-                result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command",
+                result = external_run([powershell, "-NoProfile", "-NonInteractive", "-Command",
                     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"],
                     capture_output=True, encoding="utf-8", errors="replace", timeout=5, check=False,
                     creationflags=subprocess.CREATE_NO_WINDOW)
@@ -93,7 +99,7 @@ def installed_apps() -> list[Application]:
         directory_default = ""
         if shutil.which("xdg-mime"):
             try:
-                result = subprocess.run(["xdg-mime", "query", "default", "inode/directory"],
+                result = external_run(["xdg-mime", "query", "default", "inode/directory"],
                                         capture_output=True, text=True, timeout=2, check=False)
                 directory_default = result.stdout.strip()
             except (OSError, subprocess.TimeoutExpired):
@@ -148,7 +154,7 @@ def default_browser(apps: list[Application]) -> Application | None:
     browsers = [app for app in apps if app.browser]
     if sys.platform.startswith("linux") and shutil.which("xdg-mime"):
         try:
-            result = subprocess.run(["xdg-mime", "query", "default", "x-scheme-handler/http"],
+            result = external_run(["xdg-mime", "query", "default", "x-scheme-handler/http"],
                                     capture_output=True, text=True, timeout=2, check=False)
             found = next((app for app in browsers if app.identifier == result.stdout.strip()), None)
             if found is not None:
@@ -211,7 +217,7 @@ class X11Input:
 
     def press(self, key: str) -> None:
         self._check()
-        symbol = self.keys.string_to_keysym({"winleft": "Super_L", "esc": "Escape", " ": "space", ".": "period", "_": "underscore", "+": "plus", "-": "minus"}.get(key, key))
+        symbol = ord(key) if len(key) == 1 and key.isascii() else self.keys.string_to_keysym({"winleft": "Super_L", "esc": "Escape", "enter": "Return", "ctrl": "Control_L"}.get(key, key))
         code = self.display.keysym_to_keycode(symbol)
         if not code:
             raise ForgeError("The current keyboard layout does not support the requested key")
@@ -224,6 +230,24 @@ class X11Input:
         if shift:
             self.test.fake_input(self.display, self.x.KeyRelease, shift_code)
         self.display.sync()
+
+    def hotkey(self, *keys: str) -> None:
+        self._check()
+        modifiers = {"ctrl": "Control_L", "shift": "Shift_L", "alt": "Alt_L", "win": "Super_L"}
+        held = []
+        try:
+            for key in keys[:-1]:
+                code = self.display.keysym_to_keycode(self.keys.string_to_keysym(modifiers.get(key, key)))
+                if not code:
+                    raise ForgeError("The current keyboard layout does not support the shortcut")
+                self.test.fake_input(self.display, self.x.KeyPress, code)
+                held.append(code)
+            if keys:
+                self.press(keys[-1])
+        finally:
+            for code in reversed(held):
+                self.test.fake_input(self.display, self.x.KeyRelease, code)
+            self.display.sync()
 
     def write(self, text: str, interval: float) -> None:
         for key in text:
@@ -299,6 +323,8 @@ class NativeDesktop:
         self.motion = config.desktop_motion_ms / 1000
         self._config = config
         self._owned_windows: dict[WindowIdentity, Application] = {}
+        self._last_launch: tuple[str, float] | None = None
+        self._last_search: tuple[str, str, str, float] | None = None
         self._bounds: tuple[int, int, int, int] | None = None
         self._pointer: tuple[int, int] | None = None
         self._search_label: tuple[int, int] | None = None
@@ -372,7 +398,7 @@ class NativeDesktop:
             return None
         try:
             def setting(name):
-                reply = subprocess.run(["gsettings", "get", "org.cinnamon", name], capture_output=True, text=True, timeout=1, check=True)
+                reply = external_run(["gsettings", "get", "org.cinnamon", name], capture_output=True, text=True, timeout=1, check=True)
                 return ast.literal_eval(reply.stdout.strip())
             for applet in setting("enabled-applets"):
                 match = re.fullmatch(r"panel(\d+):(left|center|right):\d+:menu@cinnamon\.org:\d+", applet)
@@ -391,7 +417,7 @@ class NativeDesktop:
         monitor, edge, align = self._panel or (0, "bottom", "left")
         if shutil.which("xrandr"):
             try:
-                result = subprocess.run(["xrandr", "--listmonitors"], capture_output=True, text=True, timeout=1, check=True)
+                result = external_run(["xrandr", "--listmonitors"], capture_output=True, text=True, timeout=1, check=True)
                 for line in result.stdout.splitlines():
                     match = re.search(r"^\s*(\d+):.*?\s(\d+)/\d+x(\d+)/\d+([+-]\d+)([+-]\d+)\s", line)
                     if match and int(match.group(1)) == monitor:
@@ -477,7 +503,7 @@ class NativeDesktop:
             return str(handle) if handle else None
         if shutil.which("xprop"):
             try:
-                result = subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True, timeout=1)
+                result = external_run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True, timeout=1)
                 if result.returncode == 0:
                     match = re.search(r"0x[0-9a-fA-F]+", result.stdout)
                     return match.group() if match else None
@@ -529,6 +555,8 @@ class NativeDesktop:
 
 
     def search(self, query: str) -> list[TextBox]:
+        started = time.monotonic()
+        _logger.info("desktop.search.start query=%s os=%s", query[:64], sys.platform)
         if not query.isascii() or not re.fullmatch(r"[A-Za-z0-9 ._+-]{1,64}", query):
             raise ForgeError("The app search requires a short plain application name")
         self._pointer = tuple(self.input.position())
@@ -543,6 +571,7 @@ class NativeDesktop:
         time.sleep(0.5)
         opened = self._capture()
         self._launcher_focus = self._focus()
+        _logger.info("desktop.launcher.focus observed=%s", self._launcher_focus is not None)
         if os.name == "nt" and self._launcher_focus is None:
             raise ForgeError("Could not verify the Windows Search foreground window.")
         try:
@@ -581,6 +610,7 @@ class NativeDesktop:
             x, y = self._search_label
             result = [box for box in result if not (normalize(box.text) == normalize(query)
                        and abs(box.center[1] - y) <= 22 and abs(box.center[0] - x) < 180)]
+        _logger.info("desktop.search.complete query=%s boxes=%s elapsed_ms=%.0f", query[:64], len(result), (time.monotonic()-started)*1000)
         return result
 
     def dismiss(self) -> None:
@@ -614,6 +644,8 @@ class NativeDesktop:
         previous = self._window_snapshot()
         self._untouched()
         self.input.click()
+        self._last_launch = (application.identifier, time.monotonic())
+        _logger.info("desktop.launch.clicked app=%s score=%.2f", application.name, candidate.score)
         self._pointer = tuple(self.input.position())
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
@@ -625,9 +657,55 @@ class NativeDesktop:
                     window = current[handle]
                     if window.process and window.classes:
                         self._owned_windows[window] = application
+                _logger.info("desktop.launch.verified app=%s elapsed_ms=%.0f", application.name, (time.monotonic()-self._last_launch[1])*1000)
                 return True
             time.sleep(.25)
+        _logger.warning("desktop.launch.unverified app=%s timeout_s=12", application.name)
         return False
+
+    def is_active(self, application: Application) -> bool:
+        return self._active_matches(application)
+
+    def recently_selected(self, application: Application) -> bool:
+        selected = getattr(self, "_last_launch", None)
+        return bool(selected and selected[0] == application.identifier and time.monotonic() - selected[1] < 18)
+
+    def search_web(self, application: Application, query: str, *, provider: str = "duckduckgo") -> bool:
+        if not application.browser or not self.is_active(application):
+            raise ForgeError("I could not verify the requested browser is in the foreground.")
+        if not query.strip() or len(query) > 500 or any(ord(character) < 32 for character in query):
+            raise ForgeError("Use a short, plain browser search phrase.")
+        signature = (application.identifier, provider, sha256(query.encode("utf-8")).hexdigest())
+        previous = getattr(self, "_last_search", None)
+        if previous and previous[:3] == signature and time.monotonic() - previous[3] < 8:
+            _logger.info("desktop.browser_search.duplicate_prevented app=%s", application.name)
+            return False
+        base = "https://www.google.com/search?" if provider == "google" else "https://duckduckgo.com/?"
+        address = base + urlencode({"q": query})
+        self._pointer = tuple(self.input.position())
+        self._launcher_focus = self._focus()
+        if self._launcher_focus is None:
+            raise ForgeError("Could not verify the browser window before typing.")
+        self._untouched()
+        self._verify_focus()
+        # A new tab preserves the page the user was working on.
+        self.input.hotkey("ctrl", "t")
+        time.sleep(.25)
+        self._untouched()
+        self._verify_focus()
+        self.input.hotkey("ctrl", "l")
+        self._verify_focus()
+        for index in range(0, len(address), 24):
+            self._untouched()
+            self._verify_focus()
+            self.input.write(address[index:index+24], interval=.012)
+        self._untouched()
+        self._verify_focus()
+        self.input.press("enter")
+        self._last_search = (*signature, time.monotonic())
+        _logger.info("desktop.browser_search.submitted app=%s provider=%s query_chars=%s", application.name, provider, len(query))
+        return True
+
 
     def _active_handle(self) -> int | None:
         focus = self._focus()
@@ -769,11 +847,11 @@ class NativeDesktop:
                     kernel32.CloseHandle(handle)
         elif shutil.which("xprop"):
             try:
-                active = subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True, timeout=1).stdout
+                active = external_run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True, timeout=1).stdout
                 match = re.search(r"0x[0-9a-fA-F]+", active)
                 if match:
                     ident = int(match.group(), 16)
-                    result = subprocess.run(["xprop", "-id", hex(ident), "WM_CLASS"], capture_output=True, text=True, timeout=1)
+                    result = external_run(["xprop", "-id", hex(ident), "WM_CLASS"], capture_output=True, text=True, timeout=1)
                     if result.returncode == 0:
                         labels.extend(re.findall(r'"([^"]+)"', result.stdout))
             except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -803,6 +881,30 @@ def open_visible(name: str, config: Config, *, backend: DesktopBackend | None = 
         raise ForgeError("Another Forge session is already controlling the desktop. Try again when it finishes.") from exc
 
 
+def open_browser_search(name: str, query: str, config: Config, *, backend: NativeDesktop,
+                        apps: list[Application], choose_alternative=None, provider: str = "duckduckgo") -> str:
+    if not config.desktop_control:
+        raise ForgeError("Desktop interaction is disabled in settings.")
+    browsers = [app for app in apps if app.browser]
+    generic = normalize(name) in {"browser", "web browser"}
+    target = default_browser(apps) if generic else next((app for app in browsers if app.matches(name)), None)
+    if target is None and browsers and choose_alternative is not None:
+        target = choose_alternative(browsers)
+    if target is None:
+        return "I couldn't select an installed browser. Choose an available browser and try again."
+    try:
+        with FileLock(config.controls_dir / "desktop-input.lock", timeout=0):
+            if not backend.is_active(target):
+                outcome = _open_visible(target.name, config, backend=backend, apps=browsers, choose_alternative=choose_alternative, language="en")
+                if not backend.is_active(target):
+                    return outcome
+            if backend.search_web(target, query, provider=provider) is False:
+                return "Those search results are already open."
+    except LockTimeoutError as exc:
+        raise ForgeError("Another Forge session is already controlling the desktop.") from exc
+    return f"I opened the search results in {target.name}."
+
+
 def _open_visible(name: str, config: Config, *, backend: DesktopBackend | None,
                   apps: list[Application] | None, choose_alternative, language: str = "en") -> str:
     if not config.desktop_control:
@@ -821,6 +923,13 @@ def _open_visible(name: str, config: Config, *, backend: DesktopBackend | None,
         if target is None:
             return "No unambiguous default browser was selected."
     backend = backend if backend is not None else NativeDesktop(config)
+    if target is not None and isinstance(backend, NativeDesktop):
+        if backend.is_active(target):
+            _logger.info("desktop.launch.already_active app=%s", target.name)
+            return f"{target.name} is already open and active."
+        if backend.recently_selected(target):
+            _logger.info("desktop.launch.duplicate_prevented app=%s", target.name)
+            return f"I already selected {target.name}. Give its window time to appear before retrying."
     query = target.name if target is not None and (generic or normalize(name) not in normalize(target.name)) else name
     results = backend.search(query)
     if target is None:
@@ -843,7 +952,12 @@ def _open_visible(name: str, config: Config, *, backend: DesktopBackend | None,
         if len(registered_label) == 1:
             matches = registered_label
     # Never click an ambiguous text match or a result inferred only from inventory.
+    _logger.info("desktop.launch.matches app=%s count=%s", target.name, len(matches))
     if len(matches) != 1:
+        # Restrict diagnostic OCR snippets to labels resembling the requested app.
+        near = [f"{box.text[:60]} ({box.score:.2f})" for box in results
+                if SequenceMatcher(None, normalize(box.text), normalize(target.name)).ratio() >= .65][:5]
+        _logger.info("desktop.launch.near_labels app=%s labels=%s", target.name, near)
         backend.dismiss()
         raise ForgeError(f"I found {target.name} in the app inventory, but could not verify a unique visible launcher result.")
     if not backend.choose(matches[0], target):

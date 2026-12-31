@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 
+from forge.runtime import python_executable
 from forge.errors import ToolError
 from forge.shield.classifier import Risk
 from forge.storage import JsonObject, JsonValue
@@ -64,7 +65,7 @@ def prepare_tests(context: ToolContext, args: JsonObject) -> JsonObject:
     extra = args["args"]
     if not isinstance(extra, list):
         raise ToolError("Test runner args must be an array")
-    command: list[JsonValue] = [sys.executable, "-m", runner]
+    command: list[JsonValue] = [python_executable(), "-m", runner]
     if runner == "unittest":
         command.append("discover")
     command.extend(extra)

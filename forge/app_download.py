@@ -12,6 +12,7 @@ import sys
 from typing import Callable
 from uuid import uuid4
 
+from forge.runtime import external_run
 from forge.config import Config
 from forge.desktop import Application, normalize
 from forge.errors import ForgeError
@@ -36,7 +37,7 @@ class Package:
 def _run(command: list[str], timeout: int) -> str:
     ensure_standard_user()
     try:
-        result = subprocess.run(unprivileged_argv(command), capture_output=True, text=True, errors="replace",
+        result = external_run(unprivileged_argv(command), capture_output=True, text=True, errors="replace",
                                 stdin=subprocess.DEVNULL, timeout=timeout, check=False,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     except (OSError, subprocess.TimeoutExpired) as exc:

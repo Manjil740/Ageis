@@ -7,12 +7,13 @@ import os
 import re
 import webbrowser
 import logging
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import subprocess
 import sys
 import threading
 
+from forge.runtime import external_popen, python_executable
+from forge.diagnostics import start_diagnostics, stop_diagnostics, note_launcher
 from forge.config import load_config
 from forge.desktop import Application
 from forge.errors import ForgeError, LockTimeoutError
@@ -46,6 +47,7 @@ def run_background(root: Path) -> int:
     try:
         lock.__enter__()
     except LockTimeoutError:
+        note_launcher(root, "background.duplicate suppressed by active session lock")
         marker = root / ".forge-show"
         if not marker.is_symlink():
             try:
@@ -54,14 +56,14 @@ def run_background(root: Path) -> int:
                 pass
         return 0
 
-    logger = logging.getLogger("forge.voice.background")
+    logger = logging.getLogger("forge.ui.background")
     try:
-        config.logs_dir.mkdir(parents=True, exist_ok=True)
-        handler = RotatingFileHandler(config.logs_dir / "background.log", maxBytes=256_000, backupCount=2, encoding="utf-8")
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-        logger.addHandler(handler)
+        handler = start_diagnostics(config.logs_dir)
     except OSError:
         handler = None
+    logger.info("background.started startup=%s wake=%s muted=%s model=%s voice=%s",
+                os.environ.get("FORGE_LOGIN_START") == "1", config.voice_wake_word, config.voice_microphone_muted,
+                config.model_chat or config.model_fast, config.voice_name)
 
     app = QApplication([])
     app.setApplicationName("Forge")
@@ -312,6 +314,7 @@ def run_background(root: Path) -> int:
 
     def open_settings() -> None:
         nonlocal settings_process, settings_url
+        logger.info("settings.requested existing_session=%s", settings_process is not None and settings_process.poll() is None)
         if settings_process is not None and settings_process.poll() is None:
             if settings_url is not None:
                 show_settings_url(settings_process.pid, settings_url)
@@ -323,7 +326,7 @@ def run_background(root: Path) -> int:
         try:
             environment = os.environ.copy()
             environment["FORGE_SETTINGS_MANAGED"] = "1"
-            settings_process = subprocess.Popen([sys.executable, "-u", "-m", "main", "settings", "--no-browser"], cwd=root, env=environment,
+            settings_process = external_popen([python_executable(), "-u", "-m", "main", "settings", "--no-browser"], cwd=root, env=environment,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         except OSError as exc:
@@ -399,12 +402,12 @@ def run_background(root: Path) -> int:
     try:
         return app.exec()
     finally:
+        logger.info("background.stopping")
         worker.shutdown()
         ready.unlink(missing_ok=True)
         thread.join(timeout=3)
         if overlay is not None:
             overlay.__exit__(None, None, None)
         if handler is not None:
-            logger.removeHandler(handler)
-            handler.close()
+            stop_diagnostics(handler)
         lock.__exit__(None, None, None)

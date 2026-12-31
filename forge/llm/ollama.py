@@ -83,7 +83,7 @@ class OllamaProvider:
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
             raise LLMResponseError("Ollama response is missing message.content text")
-        _logger.debug("Ollama %s completed in %.2fs, input tokens=%s, output tokens=%s, stop=%s",
+        _logger.info("Ollama %s completed in %.2fs, input tokens=%s, output tokens=%s, stop=%s",
                       self.model, time.monotonic() - started, response.get("prompt_eval_count"),
                       response.get("eval_count"), response.get("done_reason"))
         if self.reject_truncated and response.get("done_reason") == "length":

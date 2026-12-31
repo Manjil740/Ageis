@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import time
 
+from forge.runtime import external_run
 from forge.errors import ForgeError
 from forge.i18n import tr
 from forge.shield.classifier import Risk
@@ -60,7 +61,7 @@ def flatpak_updates(consent: Callable[[ConsentRequest], bool], *, online: bool =
     updates: list[Update] = []
     for system, command in zip((False, True), commands, strict=True):
         try:
-            result = subprocess.run(unprivileged_argv(command), capture_output=True, text=True,
+            result = external_run(unprivileged_argv(command), capture_output=True, text=True,
                                     timeout=20, check=False)
         except (OSError, subprocess.TimeoutExpired):
             continue

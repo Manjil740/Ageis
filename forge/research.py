@@ -25,6 +25,7 @@ import xml.etree.ElementTree as ET
 
 import requests
 
+from forge.runtime import external_popen
 from forge.errors import ForgeError, LLMError
 from forge.i18n import tr
 from forge.llm.jsonmode import parse_json
@@ -637,7 +638,7 @@ def open_research_browser(urls: list[str]) -> bool:
     else:
         command = [browser, f"--user-data-dir={profile}", "--incognito", "--no-first-run", "--no-default-browser-check", "--new-window", *urls]
     try:
-        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        process = external_popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
         shutil.rmtree(profile, ignore_errors=True)
         return False

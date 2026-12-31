@@ -15,6 +15,7 @@ function localizeStatic(){
 const options = [
   ["voice","Offline voice","Natural Kokoro speech and Whisper recognition",true],
   ["desktop","Desktop overlay","Animated subtitles and a hidden background assistant; prepares a private X11 library if needed",true],
+  ["windows_executable","Build Forge.exe listener (Windows only)","Optional Windows-only executable. Builds a windowless listener during setup; Linux users must leave this disabled.",false],
   ["automation","Visible desktop control","Keyboard, mouse and local screen recognition",true],
   ["wake","Allow background wake listening","Keep the microphone available while your session is active. Forge processes speech locally and wakes only for your chosen phrase.",true],
   ["piper","Piper fallback","An additional offline speaking voice",false],
@@ -282,6 +283,11 @@ function syncFeatureControls(){
   if(!voice||!desktop)return;
   for(const name of ["wake","piper","download_voice"])get(name).disabled=!voice.checked;
   get("startup").disabled=!desktop.checked;
+  const executable=get("windows_executable");
+  if(executable){
+    executable.disabled=!desktop.checked||state.windows_executable_available!==true;
+    if(state.windows_executable_available!==true)executable.checked=false;
+  }
 }
 function payload() {
   const values={};for(const [key,input] of settingsInputs){if(!input.disabled) values[key]=input.dataset.clear==="true"?null:input.type==="checkbox"?input.checked:input.type==="number"?Number(input.value):input.value;}

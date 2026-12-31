@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import textwrap
+import time
 from typing import Any
 
 import numpy as np
@@ -449,7 +450,11 @@ class LocalVoice:
                 if cancel is not None and cancel():
                     return None
                 if recording is not None:
+                    decode_started = time.monotonic()
                     command = self._wake_text(recording, phrase)
+                    _logger.info("wake.decode captured_ms=%.0f elapsed_ms=%.0f matched=%s issue=%s",
+                                 recording.size / _SAMPLE_RATE * 1000, (time.monotonic()-decode_started)*1000,
+                                 command is not None, self.last_recognition.get("issue","none"))
                     del recording
                     clipping = self.last_recognition.get("issue") == "clipping"
                     if clipping != overloaded:

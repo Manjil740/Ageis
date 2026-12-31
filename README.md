@@ -28,7 +28,7 @@ Phase 11 validates the Linux release candidate with a full cached desktop instal
 
 On the tested Linux laptop, the installed four-command benchmark measured warm medians of 1.21 seconds for transcription and 2.39 seconds for speech synthesis on the final system-Python installation. Cached desktop installation, private X11 library preparation and model reuse completed in 18.36 seconds, and reinstallation took 4.12 seconds. The expanded wake comparison measured median decoding of 1.34 seconds in clean speech and 1.22 seconds with synthetic noise; the optional recovery pass takes longer. The earlier live Calculator launch took 7.19 seconds. These are measured samples from one device, not universal latency targets.
 
-Additional languages (Nepali, Mandarin Chinese, Hindi, Spanish, French and Italian), native Wayland desktop control, full Windows live validation and macOS support are upcoming work.
+Additional languages (Nepali, Mandarin Chinese, Hindi, Spanish, French and Italian), a two-to-four-stage voice-recognition evaluation, optional simple spoken setup calibration, native Wayland desktop control, full Windows live validation and macOS support are upcoming work. The recognition model and wake-phrase algorithm are unchanged by this update.
 
 ## 1. What Forge does
 
@@ -56,7 +56,7 @@ Forge's planning quality depends on the selected model, the goal and available r
 | Piper fallback | Optional voice extra |
 | Local graphical installer, uninstaller and settings | Implemented |
 | Visible app launching and browser discovery | Optional automation extra, X11 and Windows backend |
-| Consent-based sourced research and memory notices | Optional research workflow |
+| Explicit browser search and sourced research | Visible browser navigation for requested searches, consent for inferred online research and memory notices |
 | English voice commands and interface | Current supported language |
 | Additional languages | Upcoming feature (Nepali, Mandarin, Hindi, Spanish, French and Italian) |
 | Explicit application closure | Available on request |
@@ -162,7 +162,11 @@ Open Forge from the application menu or say “Forge, open settings.” For opti
 & $ForgeExe settings
 ```
 
-If you selected a different installation folder, change `$ForgeRoot` to that folder. Windows uses native `.lnk` application and sign-in shortcuts created with Windows PowerShell. The launcher uses a windowless supervisor and hides child console processes while retaining redirected output. Windows-specific shortcut ownership, startup and download consent behavior has been exercised with simulated Windows services on Linux. A real Windows device is still needed to validate the installer, microphone, Qt overlay and desktop interaction.
+If you selected a different installation folder, change `$ForgeRoot` to that folder. Windows uses native `.lnk` application and sign-in shortcuts created with Windows PowerShell.
+
+**Optional Windows-only executable listener.** During setup, select **Build Forge.exe listener (Windows only)** if you prefer a packaged background executable. It is unchecked by default. The installer detects Windows, prepares PyInstaller in the managed environment and builds a windowless one-directory `forge-runtime\Forge.exe` bundle locally. The actual background listener runs inside that executable, and native shortcuts point directly to it. Keep its supporting `_internal` directory together with the executable. The managed Python environment remains available for settings, overlay helpers and project tools. Building the bundle takes additional installation time and disk space. The setup verifies the packaged runtime before launching it. Unchecking the option retains the original Python-based windowless listener. Linux users must leave this option disabled and setup detects Linux and skips executable packaging automatically. PyInstaller must build the Windows executable on Windows, so actual binary validation remains pending. See the [PyInstaller documentation](https://pyinstaller.org/en/stable/) for packaging behavior.
+
+The launcher hides child console processes while retaining redirected output. Windows-specific shortcut ownership, startup and download consent behavior has been exercised with simulated Windows services on Linux. A real Windows device is still needed to validate the installer, microphone, Qt overlay and desktop interaction.
 
 ### Linux installation (Ubuntu, Debian, Mint and other distributions)
 
@@ -183,7 +187,7 @@ python3 --version
 python3 install.py
 ```
 
-The graphical installer lets you select the same model, voice, desktop, download and privacy preferences as on Windows. Forge reuses compatible speech files from an existing source configuration and skips Ollama pulls for models already present in the configured catalog. Only missing selected speech/model assets require downloads. When the default local Ollama server is unavailable, the desktop background assistant tries to start the installed binary bound to loopback. If Ollama is missing, follow the installer’s official prerequisite link.
+Setup detects Linux automatically and selects the native Linux installation path. The Windows-only Forge.exe packaging option is disabled on Linux and must not be used there. The graphical installer lets you select the same other model, voice, desktop, download and privacy preferences as on Windows. Forge reuses compatible speech files from an existing source configuration and skips Ollama pulls for models already present in the configured catalog. Only missing selected speech/model assets require downloads. When the default local Ollama server is unavailable, the desktop background assistant tries to start the installed binary bound to loopback. If Ollama is missing, follow the installer’s official prerequisite link.
 
 After the installer finishes, Forge starts in the background if desktop startup is enabled and readiness checks pass. Otherwise, open Forge from the application menu or run the following from your terminal. Change the location if you installed to a custom folder.
 
@@ -317,7 +321,9 @@ In `forge assistant`, type a request at the prompt, enter `voice` for a single s
 | `Close Calculator` | Requests normal closure of a Forge-opened or verified foreground Calculator window |
 | `What is 17 plus 25?` | Answers `42` through local arithmetic without model inference |
 | `Create hello.txt containing exactly Hello from Forge and verify its content.` | Creates a verified write-and-read plan in a workspace |
-| `Research when Python 3.0 was released` | Requests permission to search and then retrieve exact source pages |
+| `Open Brave and search for Python tutorials` | Opens the installed browser and visibly submits the requested search without another approval |
+| `Research when Python 3.0 was released` | The explicit research request authorizes a bounded source search and verified retrieval |
+| `Open file "notes.txt" and replace "draft" with "final"` | Makes the exact requested text replacement in the named existing file |
 | `Done` | Acknowledges completion and leaves applications open |
 | `Close work apps` | Requests normal closure of windows Forge opened in the current session |
 | `Download Brave` | Requests approval to search the trusted catalog, then separately asks before downloading an identified package |
@@ -330,17 +336,18 @@ Online research requires approval for the search and proposed source URLs. If th
 
 ```mermaid
 flowchart TD
-    A[User asks for research or missing app] --> B[Approve trusted online search]
-    B -->|Decline| C[Stop]
-    B -->|Approve| D[Show exact sources or package]
-    D --> E[Approve retrieval or download]
-    E -->|Decline| C
-    E -->|Research| F[Compare evidence and cite sources]
-    F --> G[Offer summery.txt]
-    E -->|Package| H[Download to user-controlled location]
+    A[Explicit browser search] --> B[Open verified browser and submit query]
+    C[Explicit research request] --> D[Bounded search and validated sources]
+    E[Assistant identifies an information gap] --> F[Ask permission before online research]
+    F -->|Approve| D
+    F -->|Decline| G[Stop]
+    D --> H[Compare evidence and cite sources]
+    H --> I[Offer summery.txt]
+    J[Missing application] --> K[Ask permission to search official catalog]
+    K --> L[Identify exact package and request download approval]
 ```
 
-The approved search and page URLs appear as the browser visits them in transparency mode. The local report highlights the evidence used. For application downloads, the approval displays the package identifier and trusted origin.
+An explicit browser search or research request is sufficient authorization for that bounded task. When Forge decides it needs internet evidence to answer an ordinary question, it asks first. The validated search and page URLs appear as the browser visits them in transparency mode. The local report highlights the evidence used. For application downloads, the approval displays the package identifier and trusted origin.
 
 #### Voice and animated overlay
 
@@ -388,7 +395,7 @@ Kokoro `af_heart` remains the preferred default voice. Auto mode uses an install
 
 #### English voice settings
 
-English is the supported language for the current release. Use `forge settings` to choose your microphone, speaker, voice and speech recognition model. Whisper and Kokoro work locally after one-time model preparation. If the microphone meter stays near maximum and Forge reports overloaded audio, reduce the operating system's microphone gain before recording again.
+English is the supported language for the current release. A future voice update will evaluate two to four recognition stages, simple optional spoken calibration sentences during setup, and improved wake accuracy. This is planned work. Use `forge settings` to choose your microphone, speaker, voice and speech recognition model. Whisper and Kokoro work locally after one-time model preparation. If the microphone meter stays near maximum and Forge reports overloaded audio, reduce the operating system's microphone gain before recording again.
 
 Run `forge doctor --voice-benchmark` to measure offline speech synthesis and transcription using four distinct synthetic English commands. The diagnostic does not activate the microphone or save audio.
 
@@ -396,9 +403,13 @@ Nepali, Mandarin Chinese, Hindi, Spanish, French and Italian are upcoming featur
 
 #### Application cleanup
 
-Ask Forge to open an installed application by its name, such as Calculator, Brave or Firefox. It uses the visible launcher and verifies the resulting window. Applications stay open when the plan finishes, when you say “Done,” or when you quit Forge. Say “Close Calculator” to close that verified window, or “Close work apps” to close the windows Forge opened during the current session. Save prompts remain under your control.
+Ask Forge to open an installed application by its name, such as Calculator, Brave or Firefox. It uses the visible launcher and verifies the resulting window. If the same app is already active or was just selected and is still opening, Forge avoids launching it again. Say “Open Brave and search for Python tutorials” or “Search for Python tutorials in Firefox.” Forge opens the verified browser, creates a tab, and types the requested search visibly without a separate approval. An explicit text edit such as replacing or appending quoted text in a named existing file is applied within that exact file scope. Changes outside the requested scope, administrative actions and consequential operations still require authorization. Applications stay open when the plan finishes, when you say “Done,” or when you quit Forge. Say “Close Calculator” to close that verified window, or “Close work apps” to close the windows Forge opened during the current session. Save prompts remain under your control.
 
 When an application is missing, Forge offers installed browser alternatives where relevant. It can request permission to search an official package catalog when enabled. After you choose an exact result, Forge requests a separate download approval. Linux uses a verified signed Flathub repository and downloads to the per-user Flatpak cache. Windows uses the official WinGet catalog and saves the installer to the Forge data directory. You decide when to install and launch it. The Windows download mechanism follows the [WinGet download command](https://learn.microsoft.com/windows/package-manager/winget/download); live Windows acceptance is pending.
+
+### Runtime diagnostics
+
+The background listener records timestamped launch, wake-detection, capture, recognition, request routing, model timing, speech timing, desktop and error events in the local data directory under `logs/log.txt`. The log is rotated and omits raw microphone recordings, arbitrary conversation bodies and known credential values. On Linux the default location is `~/.local/share/forge-data/logs/log.txt`. On Windows it is `%LOCALAPPDATA%\Forge-data\logs\log.txt`. If an application fails to open, check the recorded launcher focus, matching labels and window-verification result.
 
 ### Updating, repairing and uninstalling
 
@@ -597,7 +608,7 @@ The workspace jail resolves paths within the plan root, rejects traversal and sy
 | Medium | Approval remembered per tool and plan |
 | High | Explicit approval of each effective action |
 
-`--yes` automatically approves low and medium risks. High-risk commands, deletion, shared memory writes, network fetches and plan lifecycle actions invoked as tools always require consent. The denylist blocks prohibited actions before any approval. Declining a step pauses the plan so it can be reviewed and resumed.
+`--yes` automatically approves low and medium risks. High-risk commands, deletion, shared memory writes, network fetches and plan lifecycle actions invoked as tools always require consent. Direct, precisely scoped file edits and explicitly requested local project tests can proceed on the stated authorization. The denylist blocks prohibited actions before any approval. Declining a step pauses the plan so it can be reviewed and resumed.
 
 An approved arbitrary Python or shell process may access resources available to that process's OS user. Run untrusted projects in a separate operating-system sandbox when necessary.
 
@@ -853,4 +864,4 @@ For real-device verification, run `forge doctor --voice --desktop --automation -
 
 **Does Forge work on macOS?** macOS support is coming soon. The current installation workflow targets Windows and Linux.
 
-**What is planned next?** More reliable complex-project generation with compact local models, complete Windows native desktop validation, native Wayland support, additional languages and macOS support. Consult [Current progress](#current-progress) for the latest observed results and [How to install and use Forge](#4-how-to-install-and-use-forge) for setup instructions.
+**What is planned next?** More reliable complex-project generation, two-to-four-stage voice recognition and optional simple spoken setup calibration, better wake-call accuracy, complete Windows native desktop and optional executable validation, native Wayland support, additional languages and macOS support. Consult [Current progress](#current-progress) for the latest observed results and [How to install and use Forge](#4-how-to-install-and-use-forge) for setup instructions.

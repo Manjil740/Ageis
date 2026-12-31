@@ -37,6 +37,9 @@ nepali = [
     "sherpa-onnx>=1.12,<2",  # Ratna (Ampixa Labs) local Nepali ASR
     "piper-tts>=1.5,<2",     # Native Nepali neural speech
 ]
+windows-executable = [
+    "pyinstaller>=6.11,<7; platform_system == 'Windows'",  # Optional Windows-only listener packager
+]
 automation = [
     "pyautogui>=0.9.54,<1; platform_system == 'Windows'",  # Native visible input on Windows
     "python3-Xlib>=0.15; platform_system == 'Linux'",  # Native XTEST input without Tk

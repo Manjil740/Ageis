@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path
 import json
+import logging
 import operator
 import platform
 import re
@@ -16,7 +17,7 @@ import threading
 from typing import Callable
 
 from forge import __version__
-from forge.desktop import Application, NativeDesktop, browser_request, installed_apps, normalize, open_visible
+from forge.desktop import Application, NativeDesktop, browser_request, installed_apps, normalize, open_visible, open_browser_search
 from forge.errors import ForgeError, LLMConnectionError, LLMHTTPError, LLMError
 from forge.i18n import tr
 from forge.languages import LANGUAGES, aliases_for_app, canonical_app_name, compound_request, conversation_code, local_app_query, clean_text, spoken_command
@@ -27,11 +28,13 @@ from forge.llm.router import TaskType
 from forge.privilege import Update, flatpak_updates, update_request
 from forge.research import ResearchResult, Researcher
 from forge.service import PlanService
-from forge.shield.consent import ConsentRequest
+from forge.shield.consent import ConsentRequest, ConsentManager
+from forge.tools.types import ToolContext
 from forge.storage import read_json, write_json
 from forge.ui.notice import ask, notify
 
 
+_logger = logging.getLogger(__name__)
 _POLITE = r"(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?"
 _OPEN = re.compile(r"^" + _POLITE + r"(?:open(?:\s+up)?|launch|start)\s+([^/\\:;\r\n]{1,64}?)(?:\s+please)?[.!?।]?$", re.I)
 _CLOSE = (
@@ -86,11 +89,55 @@ def app_query(text: str) -> str | None:
     if not match:
         return local_app_query(text)
     name = re.sub(r"^(?:the|my)\s+", "", match.group(1).strip(), flags=re.I)
+    name = re.sub(r"\s+(?:for me|on my (?:computer|device)|please)$", "", name, flags=re.I)
     if re.search(r"\b(?:and|then|project|directory|terminal command)\b", name, re.I) or (
         re.search(r"\b(?:file|folder)\b", name, re.I) and name.casefold() not in {"file manager", "files", "file explorer", "folder manager"}
     ):
         return None
     return name if name.casefold() in {"browser", "web browser"} else canonical_app_name(name)
+
+
+def browser_search_request(text: str) -> tuple[str, str, str] | None:
+    """Recognize an explicitly requested visible browser search, not inferred research."""
+    text = text.strip()
+    compound = re.fullmatch(r"^" + _POLITE + r"(?:open(?: up)?|launch|start)\s+(?:the |my )?(.+?)\s+(?:and|then|to)\s+(?:search(?: for)?|look up|google)\s+(.+)", text, re.I)
+    named = re.fullmatch(r"^" + _POLITE + r"search(?: for)?\s+(.+)\s+(?:in|on|using)\s+(?:the |my )?(.+)", text, re.I)
+    if compound or named:
+        name, query = (compound[1], compound[2]) if compound else (named[2], named[1])
+        name = canonical_app_name(name.strip(" .!?"))
+        if browser_request(name) or normalize(name).endswith("browser"):
+            return name, query.strip(" ."), "duckduckgo"
+        if normalize(name) == "google":
+            return "browser", query.strip(" ."), "google"
+    direct = re.fullmatch(r"^" + _POLITE + r"(google|search (?:the web|the internet|online|in (?:the )?browser))(?: for)?\s+(.+)", text, re.I)
+    if direct:
+        return "browser", direct[2].strip(" ."), "google" if direct[1].casefold()=="google" else "duckduckgo"
+    basic = re.fullmatch(r"^" + _POLITE + r"search for\s+(.+)", text, re.I)
+    if basic and not re.search(r"(?:in (?:my |the )?(?:file|folder|directory)|on my (?:computer|device))", basic[1], re.I):
+        return "browser", basic[1].strip(" ."), "duckduckgo"
+    return None
+
+
+def explicit_file_request(text: str) -> tuple[str, str, dict] | None:
+    """Handle exact, user-selected text file edits without creating a separate project."""
+    path = r'(?:"([^"]+)"|([^\r\n]+?))'
+    # A single spoken request can identify and edit exactly one file.
+    opened_patch = re.fullmatch(r"^" + _POLITE + r'open\s+(?:the )?file\s+' + path + r'\s+(?:and|then)\s+replace\s+"([^"]+)"\s+with\s+"([^"]*)"[.!?]?', text.strip(), re.I)
+    if opened_patch:
+        return "patch_file", (opened_patch[1] or opened_patch[2]).strip(), {"find": opened_patch[3], "replace": opened_patch[4], "count": 1}
+    opened_append = re.fullmatch(r"^" + _POLITE + r'open\s+(?:the )?file\s+' + path + r'\s+(?:and|then)\s+(?:append|add)\s+"([^"]*)"[.!?]?', text.strip(), re.I)
+    if opened_append:
+        return "append_file", (opened_append[1] or opened_append[2]).strip(), {"content": opened_append[3], "parents": False}
+    read = re.fullmatch(r"^" + _POLITE + r"(?:read|open)\s+(?:the )?file\s+" + path, text.strip(), re.I)
+    if read and app_query(text) is None:
+        return "read_file", (read[1] or read[2]).strip(), {}
+    patch = re.fullmatch(r"^" + _POLITE + r'replace\s+"([^"]+)"\s+with\s+"([^"]*)"\s+in\s+(?:the )?file\s+' + path, text.strip(), re.I)
+    if patch:
+        return "patch_file", (patch[3] or patch[4]).strip(), {"find":patch[1], "replace":patch[2],"count":1}
+    append = re.fullmatch(r"^" + _POLITE + r'append\s+"([^"]*)"\s+to\s+(?:the )?file\s+' + path, text.strip(), re.I)
+    if append:
+        return "append_file",(append[2] or append[3]).strip(),{"content":append[1],"parents":False}
+    return None
 
 
 def close_app_query(text: str) -> str | None:
@@ -258,6 +305,8 @@ class Assistant:
 
     def suggest_spoken_app(self, text: str) -> str | None:
         """Offer an explicit correction for a recognized app with an unclear verb."""
+        if browser_search_request(text) is not None or explicit_file_request(text) is not None:
+            return None
         request = app_query(text)
         if close_app_query(text) or _QUESTION.search(text) or compound_request(re.sub(r"^and\s+", "", text, flags=re.I)):
             return None
@@ -299,6 +348,7 @@ class Assistant:
     def _open(self, name: str) -> str:
         # Refresh inventory before an action, since apps may have been installed or removed.
         self._apps = installed_apps()
+        _logger.info("assistant.open.request app=%s installed_entries=%s",name,len(self._apps))
         generic = normalize(name) in {"browser", "web browser"}
         available = any(app.matches(name) or generic and app.browser for app in self.apps)
         if not available:
@@ -318,15 +368,50 @@ class Assistant:
         return open_visible(name, self.service.config, backend=self.desktop, apps=self.apps,
                             choose_alternative=self._alternative, language=self.language)
 
+    def _search_browser(self, name: str, query: str, provider: str) -> str:
+        if not self.service.config.desktop_control:
+            return "Visible desktop control is disabled in settings."
+        self._apps = installed_apps()
+        if self.desktop is None:
+            self.desktop = NativeDesktop(self.service.config)
+        return open_browser_search(name, query, self.service.config, backend=self.desktop, apps=self.apps,
+                                   choose_alternative=self._alternative, provider=provider)
+
+    def _edit_file(self, operation: str, raw_path: str, arguments: dict) -> str:
+        # The named file is the whole authorized scope. Reuse the tool shield
+        # and exact replacement checks instead of letting a planner infer other files.
+        path = Path(raw_path).expanduser()
+        if ".." in path.parts or not path.is_file() or path.is_symlink():
+            return "Specify the exact path to an existing regular text file."
+        path = path.absolute()
+        context = ToolContext(path.parent, self.service.config)
+        result = self.service.registry.dispatch(operation, {"path":path.name, **arguments}, context,
+            consent=ConsentManager(self.service.config, yes=True, prompt=self.consent))
+        _logger.info("assistant.file_action operation=%s success=%s", operation,result.ok)
+        if not result.ok:
+            return result.error or "The requested file action failed."
+        if operation == "read_file" and isinstance(result.data,dict):
+            return str(result.data.get("content",""))[:4000] or "The file is empty."
+        return f"I updated {path.name} as requested."
+
     def _download_app(self, name: str) -> str:
         from forge.app_download import AppDownloader
         return AppDownloader(self.service.config, self.consent, getattr(self, "choose_application", None)).find_and_download(name)
 
-    def _research(self, question: str, *, deep: bool = False, transparent: bool = False, source_urls: list[str] | None = None) -> str:
+    def _research(self, question: str, *, deep: bool = False, transparent: bool = False,
+                  source_urls: list[str] | None = None, authorized_by_request: bool = False) -> str:
         self.last_question = question
         self.researcher.language = self.language
-        self.last_research = self.researcher.research(question, deep=deep, transparent=transparent or getattr(self, "transparent_research", False), source_urls=source_urls)
-        return self.last_research.answer
+        previous = self.researcher.consent
+        if authorized_by_request:
+            # The user's explicit research request authorizes the bounded
+            # search and its validated public sources. Summary saving remains a choice.
+            self.researcher.consent = lambda request: True if request.tool in {"research_search", "research_sources"} else previous(request)
+        try:
+            self.last_research = self.researcher.research(question, deep=deep, transparent=transparent or getattr(self, "transparent_research", False), source_urls=source_urls)
+            return self.last_research.answer
+        finally:
+            self.researcher.consent = previous
 
     def _self_description(self) -> str:
         config = self.service.config
@@ -507,6 +592,12 @@ class Assistant:
             return "I'm doing well, thanks for asking! How's your day going?"
         if lower in {"thanks", "thank you", "thanks forge", "thank you forge"}:
             return "You're welcome!"
+        search_request = browser_search_request(text)
+        if search_request is not None:
+            return self._search_browser(*search_request)
+        file_request = explicit_file_request(text)
+        if file_request is not None:
+            return self._edit_file(*file_request)
         if _SETTINGS.search(text) and (re.search(r"\b(?:open|show|change|customi[sz]e|personali[sz]e|configure|make|want|like|adjust)\b", text, re.I) or lower in {"settings", "preferences"}):
             if self.open_settings is not None:
                 self.open_settings()
@@ -549,20 +640,20 @@ class Assistant:
         if lower in {"research deeper", "do more research", "research in more detail", "deep research", "थप अनुसन्धान गर", "विस्तृत अनुसन्धान गर्नुहोस्", "अझ खोज", "और शोध करो", "深入研究", "investiga más", "approfondir la recherche", "approfondisci"}:
             if self.last_question is None:
                 return tr(self.language, "Tell me what topic you want me to research.")
-            return self._research(self.last_question, deep=True)
+            return self._research(self.last_question, deep=True, authorized_by_request=True)
         transparent = any(term in lower for term in ("transparent mode", "transparency mode", "transparancy mode", "पारदर्शी मोड", "पारदर्शी मोडमा", "透明模式", "modo transparente", "mode transparent", "modalità trasparente"))
         if lower.startswith(("research ", "deep research ", "look up ", "search the internet ", "search online ")):
             question = re.sub(r"^(?:deep research|research|look up|search the internet|search online)\s+", "", text, flags=re.I)
             question = re.sub(r"\b(?:in )?(?:transparent|transparency|transparancy) mode\b", "", question, flags=re.I).strip(" ,")
             if not question:
                 question = self.last_question or ""
-            return self._research(question, deep=lower.startswith("deep research"), transparent=transparent) if question else tr(self.language, "What topic should I research?")
+            return self._research(question, deep=lower.startswith("deep research"), transparent=transparent, authorized_by_request=True) if question else tr(self.language, "What topic should I research?")
         local_research = re.fullmatch(r"(?:कृपया\s+)?(.+?)\s*(?:को बारेमा|बारे)?\s+(?:अनुसन्धान गर्नुहोस्|अनुसन्धान गर|खोज्नुहोस्|खोज|इंटरनेट पर खोजो|के बारे में शोध करो)(?:\s+पारदर्शी मोडमा)?", text, re.I)
         if local_research:
-            return self._research(local_research.group(1).strip(), deep="विस्तृत" in text, transparent=transparent)
+            return self._research(local_research.group(1).strip(), deep="विस्तृत" in text, transparent=transparent, authorized_by_request=True)
         local_prefix = re.match(r"^(?:研究|搜索|investiga(?:r)?|busca(?:r)?|recherche|cherche|ricerca|cerca)\s*(.+)$", text, re.I)
         if local_prefix:
-            return self._research(local_prefix.group(1).strip(), transparent=transparent)
+            return self._research(local_prefix.group(1).strip(), transparent=transparent, authorized_by_request=True)
         if _PROJECT.match(text) and not re.search(r"\b(?:a joke|me laugh|me feel|a suggestion|a recommendation|me a story|a poem|a story)\b", text, re.I):
             return None
         return self._question(text)

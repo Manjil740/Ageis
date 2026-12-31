@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 
+from forge.runtime import external_popen, python_executable
 from forge.errors import VoiceError
 from forge.voice.state import VoiceUpdate
 
@@ -23,11 +24,11 @@ class OverlayClient:
     def __enter__(self) -> OverlayClient:
         if importlib.util.find_spec("PySide6") is None:
             raise VoiceError('Install the desktop extra with python -m pip install -e ".[desktop]" or use --no-overlay.')
-        command = [sys.executable, "-m", "forge.ui.overlay", "--theme", self.theme]
+        command = [python_executable(), "-m", "forge.ui.overlay", "--theme", self.theme]
         if self.reduce_motion:
             command.append("--reduce-motion")
         try:
-            self._process = subprocess.Popen(
+            self._process = external_popen(
                 command, stdin=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )

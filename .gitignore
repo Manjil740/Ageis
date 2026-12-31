@@ -1,4 +1,4 @@
-# Only publish Forge source, installation metadata, and its public README.
+# Publish only Forge source, installation metadata, and public README/SETUP guides.
 *
 !/.gitignore
 !/README.md
@@ -36,4 +36,4 @@ dist/
 node_modules/
 data/
 workspaces/
-
+WINDOWS_ACCEPTANCE_CHECKLIST.md

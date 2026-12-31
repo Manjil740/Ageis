@@ -9,6 +9,7 @@ import sys
 import time
 from typing import Callable
 
+from forge.runtime import external_popen, external_run, python_executable
 from forge.shield.consent import ConsentRequest, console_prompt
 from forge.i18n import tr
 
@@ -30,17 +31,17 @@ def ask(request: ConsentRequest, *, graphical: bool = True, language: str = "en"
         "detail": tr(language, request.preview or request.tool), "language": language, "theme": theme,
         "action": json.dumps(request.arguments, indent=2, ensure_ascii=False),
     }
-    command = [sys.executable, "-m", "forge.ui.notice"]
+    command = [python_executable(), "-m", "forge.ui.notice"]
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     if cancel is None:
         try:
-            process = subprocess.run(command, input=json.dumps(payload), text=True, capture_output=True,
+            process = external_run(command, input=json.dumps(payload), text=True, capture_output=True,
                                      timeout=305, creationflags=flags)
             return process.returncode == 0 and process.stdout.strip() == "allow"
         except (OSError, subprocess.TimeoutExpired):
             return False
     try:
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        process = external_popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                    text=True, creationflags=flags)
     except OSError:
         return False
@@ -68,8 +69,8 @@ def notify(title: str, detail: str, *, graphical: bool = True, language: str = "
     print(f"{title} — {detail}", flush=True)
     if graphical and desktop_available():
         try:
-            process = subprocess.Popen(
-                [sys.executable, "-m", "forge.ui.notice"], stdin=subprocess.PIPE,
+            process = external_popen(
+                [python_executable(), "-m", "forge.ui.notice"], stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )

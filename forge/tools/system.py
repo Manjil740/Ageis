@@ -7,6 +7,7 @@ import platform
 import sys
 
 from forge import __version__
+from forge.runtime import python_executable
 from forge.shield.classifier import Risk
 from forge.storage import JsonObject
 from forge.tools.schema import object_schema
@@ -32,7 +33,7 @@ def system_info(context: ToolContext, args: JsonObject) -> ToolResult:
             "release": platform.release(),
             "architecture": platform.machine(),
             "python_version": platform.python_version(),
-            "python_executable": sys.executable,
+            "python_executable": python_executable(),
             "cpu_count": os.cpu_count(),
             "workspace": str(context.workspace),
         }

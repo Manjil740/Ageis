@@ -22,7 +22,7 @@ from forge.errors import ForgeError, ConfigError
 from forge.i18n import CATALOGUES
 from forge.languages import LANGUAGES
 from forge.install_manager import (
-    MANIFEST, SOURCE_ROOT, _ensure_venv, _python, _run, attach_data, data_locations, default_data_dir, default_install_dir, hardware_summary,
+    MANIFEST, SOURCE_ROOT, INSTALL_CHOICES, _ensure_venv, _python, _run, attach_data, data_locations, default_data_dir, default_install_dir, hardware_summary,
     install_forge, uninstall_forge, _manifest, _sync_shortcut,
 )
 from forge.storage import write_json
@@ -32,7 +32,7 @@ from forge.memory.facts import FactStore, SUMMARY_PREFIX, validate_fact_key
 
 
 _ASSETS = Path(__file__).with_name("wizard_assets")
-_CHOICES = ("voice", "desktop", "automation", "wake", "piper", "pull_models", "download_voice", "shortcut", "startup")
+_CHOICES = INSTALL_CHOICES
 
 
 class Wizard:
@@ -108,7 +108,9 @@ class Wizard:
                 feature_options.update({"desktop": manifest.get("desktop_background", True) is True,
                                         "wake": config.voice_wake_word if "desktop_background" in manifest else True, "automation": config.desktop_control,
                                         "startup": config.start_with_system})
+            feature_options["windows_executable"] = os.name == "nt" and feature_options.get("windows_executable") is True
             return {"mode": self.mode, "root": str(self.root), "fields": fields, "feature_options": feature_options,
+                    "windows_executable_available": os.name == "nt",
                     "profiles": {name: {"description": profile.description, "overrides": profile.overrides} for name, profile in PROFILES.items()},
                     "hardware": hardware, "running": self.running,
                     "voice_assets": voice_assets,

@@ -8,7 +8,7 @@ For a guided installation, use `python3 install.py` on Linux or `py -3 install.p
 
 ### Windows (PowerShell)
 
-The managed Windows installer uses native application and sign-in shortcuts, created with Windows PowerShell. Native Windows testing remains pending; shortcut and package-download contracts have been exercised with simulated Windows services on Linux.
+The managed Windows installer uses native application and sign-in shortcuts, created with Windows PowerShell. The **Build Forge.exe listener (Windows only)** setup checkbox is optional and unchecked by default. On Windows it builds a local windowless executable under `forge-runtime\Forge.exe`, and the application and startup shortcuts launch it directly. Setup detects Linux and disables this Windows-only option. Linux users must use the native Linux listener. Native Windows testing remains pending; shortcut and package-download contracts have been exercised with simulated Windows services on Linux.
 
 Run these commands from the Forge project directory.
 
@@ -152,7 +152,7 @@ forge doctor --voice --wake
 forge background
 ~~~
 
-Say “Forge” followed by your request or wait for the listening bubble. Forge answers routine requests immediately. For consequential actions or uncertain app names, it asks a spoken yes/no question. Say “bye” to return to standby. The control-panel microphone button pauses wake listening, and `forge voice --no-wake-word` enables push-to-talk for optional terminal sessions. Standby audio is processed locally without saving it.
+Say “Forge” followed by your request or wait for the listening bubble. Forge answers routine requests immediately. Say “Open Brave and search for Python tutorials” to submit a visible browser search without another approval. Exact named-file replacement or append requests are scoped to that existing file. For consequential actions or uncertain app names, it asks a spoken yes/no question. Say “bye” to return to standby. The control-panel microphone button pauses wake listening, and `forge voice --no-wake-word` enables push-to-talk for optional terminal sessions. Standby audio is processed locally without saving it. Runtime and timing diagnostics are available in the local data directory under `logs/log.txt`. The two-to-four-stage recognition evaluation and optional simple spoken setup calibration remain upcoming updates.
 
 To prepare the optional Piper fallback voice:
 
