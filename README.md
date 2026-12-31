@@ -18,7 +18,7 @@ Phase 11 validates the Linux release candidate with a full cached desktop instal
 
 | Validation | Latest recorded result |
 |---|---|
-| Automated regression tests | 472 passed |
+| Automated regression tests | 520 passed, including 15 isolated voice-foundation tests |
 | Real English voice command | File Manager opened through visible desktop interaction; closure is now explicitly requested |
 | Offline speech benchmark | 4/4 distinct commands in the installed environment. Expanded speech comparison: 7/8 exact in clean and 12 dB noise; the remaining Brave recognition had a correct installed-app suggestion. Wake cases: 14/14 clean, 13/14 noisy, zero false activations across 20 unrelated-speech trials. |
 | Local installation and removal | Full desktop, voice and automation installation from cached wheels, path with spaces, private verified X11 library, reused speech and Ollama assets, in-place upgrade, backup, retain/delete choices and workspace preservation passed on Linux |
@@ -28,7 +28,7 @@ Phase 11 validates the Linux release candidate with a full cached desktop instal
 
 On the tested Linux laptop, the installed four-command benchmark measured warm medians of 1.21 seconds for transcription and 2.39 seconds for speech synthesis on the final system-Python installation. Cached desktop installation, private X11 library preparation and model reuse completed in 18.36 seconds, and reinstallation took 4.12 seconds. The expanded wake comparison measured median decoding of 1.34 seconds in clean speech and 1.22 seconds with synthetic noise; the optional recovery pass takes longer. The earlier live Calculator launch took 7.19 seconds. These are measured samples from one device, not universal latency targets.
 
-Additional languages (Nepali, Mandarin Chinese, Hindi, Spanish, French and Italian), a two-to-four-stage voice-recognition evaluation, optional simple spoken setup calibration, native Wayland desktop control, full Windows live validation and macOS support are upcoming work. The recognition model and wake-phrase algorithm are unchanged by this update.
+Additional languages (Nepali, Mandarin Chinese, Hindi, Spanish, French and Italian), a two-to-four-stage voice-recognition pipeline, optional simple spoken setup calibration, native Wayland desktop control, full Windows live validation and macOS support are upcoming work. Voice update part one is available as an isolated development module for measuring capture quality and evaluating recognition evidence. The installed listener continues to use the current recognition model and wake-phrase algorithm.
 
 ## 1. What Forge does
 
@@ -395,7 +395,12 @@ Kokoro `af_heart` remains the preferred default voice. Auto mode uses an install
 
 #### English voice settings
 
-English is the supported language for the current release. A future voice update will evaluate two to four recognition stages, simple optional spoken calibration sentences during setup, and improved wake accuracy. This is planned work. Use `forge settings` to choose your microphone, speaker, voice and speech recognition model. Whisper and Kokoro work locally after one-time model preparation. If the microphone meter stays near maximum and Forge reports overloaded audio, reduce the operating system's microphone gain before recording again.
+English is the supported language for the current release. Use `forge settings` to choose your microphone, speaker, voice and speech recognition model. Whisper and Kokoro work locally after one-time model preparation. If the microphone meter stays near maximum and Forge reports overloaded audio, reduce the operating system's microphone gain before recording again.
+
+The improved recognition system is being developed in two parts.
+
+- **Part one — isolated foundation.** `forge/voice/recognition.py` prepares mono audio, checks microphone clipping, silence and invalid input, and assesses decoder evidence for uncertain or repeated speech. Its cached resampler produced equivalent output to the current implementation and was 1.44–1.59× faster on repeated 32 ms microphone frames in a local CPU comparison. Full-utterance resampling was approximately the same speed. Six synthetic English phrases were recognized and accepted using the existing offline Base Whisper model. These measurements are component tests, and the module remains outside the live voice pipeline.
+- **Part two — integration and acceptance (upcoming).** Connect the audio-quality and decoder-evidence stages to wake listening and follow-up recognition. Evaluate a bounded recovery pass and optional simple spoken setup calibration, measure wake delay, false activation, missed commands and transcription accuracy with native recordings, and tune the complete English experience without requiring additional models.
 
 Run `forge doctor --voice-benchmark` to measure offline speech synthesis and transcription using four distinct synthetic English commands. The diagnostic does not activate the microphone or save audio.
 
