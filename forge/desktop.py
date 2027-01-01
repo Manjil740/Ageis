@@ -226,6 +226,11 @@ class X11Input:
         if shift:
             self.test.fake_input(self.display, self.x.KeyPress, shift_code)
         self.test.fake_input(self.display, self.x.KeyPress, code)
+        if key == "winleft":
+            # Cinnamon processes its overlay shortcut on release. Give the
+            # compositor a real key-down interval before lifting Super.
+            self.display.sync()
+            time.sleep(.08)
         self.test.fake_input(self.display, self.x.KeyRelease, code)
         if shift:
             self.test.fake_input(self.display, self.x.KeyRelease, shift_code)
@@ -453,7 +458,14 @@ class NativeDesktop:
         return self._text(screen, (left, top, category_right, bottom))
 
     def _locate_launcher(self, before, opened) -> list[TextBox]:
-        regions = self._regions(before, opened)
+        try:
+            regions = self._regions(before, opened)
+        except ForgeError:
+            if not self._cinnamon or before.shape != opened.shape:
+                raise
+            # A menu may already be open or appear after the first screenshot.
+            # Only independently recognized Cinnamon categories can establish it.
+            regions = []
         if self._cinnamon:
             hint = self._cinnamon_hint(opened)
             visible = self._cinnamon_probe(opened, hint)
@@ -489,6 +501,32 @@ class NativeDesktop:
                 self._result_bounds = bounds
                 return markers
         raise ForgeError("Could not verify the visible application launcher. Open the app manually.")
+
+    def _wait_for_launcher(self, before) -> list[TextBox]:
+        """Wait for the compositor's popup and verify it before entering text."""
+        last_error: ForgeError | None = None
+        for delay in (.65, .25, .35, .5):
+            time.sleep(delay)
+            self._untouched()
+            opened = self._capture()
+            focus = self._focus()
+            if os.name == "nt" and focus is None:
+                last_error = ForgeError("Could not verify the Windows Search foreground window.")
+                continue
+            try:
+                markers = self._locate_launcher(before, opened)
+            except ForgeError as exc:
+                if before.shape != opened.shape:
+                    raise
+                last_error = exc
+                continue
+            self._launcher_focus = focus
+            self._verify_focus()
+            _logger.info("desktop.launcher.verified focus=%s", focus is not None)
+            return markers
+        assert last_error is not None
+        _logger.warning("desktop.launcher.unverified reason=%s", last_error)
+        raise last_error
 
     def _untouched(self) -> None:
         if self._pointer is not None:
@@ -561,6 +599,7 @@ class NativeDesktop:
             raise ForgeError("The app search requires a short plain application name")
         self._pointer = tuple(self.input.position())
         before = self._capture()
+        original_focus = self._focus()
         self._untouched()
         if os.name == "nt":
             # Windows Search is a visible native launcher and avoids the focus
@@ -568,26 +607,30 @@ class NativeDesktop:
             self.input.hotkey("win", "s")
         else:
             self.input.press("winleft")
-        time.sleep(0.5)
-        opened = self._capture()
-        self._launcher_focus = self._focus()
-        _logger.info("desktop.launcher.focus observed=%s", self._launcher_focus is not None)
-        if os.name == "nt" and self._launcher_focus is None:
-            raise ForgeError("Could not verify the Windows Search foreground window.")
         try:
-            markers = self._locate_launcher(before, opened)
+            markers = self._wait_for_launcher(before)
         except ForgeError:
-            # On Cinnamon, Super may close a menu that was already visible. Only
-            # verify the original screenshot if the normal opening check failed.
-            if not self._cinnamon or self._cinnamon_pane(self._cinnamon_probe(before, self._cinnamon_hint(before))) is None:
+            if not self._cinnamon:
                 raise
             self._untouched()
-            self._verify_focus()
+            current = self._capture()
+            if original_focus is None or self._focus() != original_focus or before.shape != current.shape:
+                raise
+            # Retry once if Super toggled a previously verified menu closed, or
+            # if no popup was observed at all and the user's focus is unchanged.
+            prior_menu = self._cinnamon_pane(self._cinnamon_probe(before, self._cinnamon_hint(before))) is not None
+            try:
+                self._regions(before, current)
+            except ForgeError as exc:
+                unchanged = str(exc) == "The application launcher did not visibly open."
+            else:
+                unchanged = False
+            if not (prior_menu or unchanged):
+                raise
+            _logger.info("desktop.launcher.retry prior_menu=%s unchanged=%s", prior_menu, unchanged)
+            before = current
             self.input.press("winleft")
-            time.sleep(.5)
-            before, opened = opened, self._capture()
-            self._launcher_focus = self._focus()
-            markers = self._locate_launcher(before, opened)
+            markers = self._wait_for_launcher(before)
         search = [box for box in markers if "search" in normalize(box.text)]
         self._search_label = search[0].center if search else None
         if os.name == "nt":

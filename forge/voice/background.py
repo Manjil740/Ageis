@@ -11,7 +11,7 @@ import logging
 import threading
 import time
 
-from forge.assistant import Assistant, app_query, browser_search_request, explicit_file_request, greeting, sleep_request
+from forge.assistant import Assistant, app_acquisition_request, app_query, browser_search_request, explicit_file_request, greeting, sleep_request
 from forge.config import Config, load_config
 from forge.desktop import Application, installed_apps
 from forge.errors import ForgeError
@@ -296,10 +296,13 @@ class BackgroundAssistant:
         app = app_query(request)
         search = browser_search_request(request)
         file_action = explicit_file_request(request)
+        acquisition = app_acquisition_request(request)
         if search:
             _logger.info("request.route browser_search browser=%s query_chars=%s",search[0],len(search[1]))
         elif file_action:
             _logger.info("request.route file_action=%s",file_action[0])
+        elif acquisition:
+            _logger.info("request.route app_acquisition app=%s", acquisition)
         elif app:
             _logger.info("request.route app=%s",app)
         else:

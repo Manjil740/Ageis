@@ -36,7 +36,12 @@ from forge.ui.notice import ask, notify
 
 _logger = logging.getLogger(__name__)
 _POLITE = r"(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?"
-_OPEN = re.compile(r"^" + _POLITE + r"(?:open(?:\s+up)?|launch|start)\s+([^/\\:;\r\n]{1,64}?)(?:\s+please)?[.!?।]?$", re.I)
+_ACTION_PREFACE = r"(?:(?:i (?:want|need|would like) (?:you )?to|i'd like (?:you )?to|help me(?: to)?)\s+)?"
+_APP_ACQUISITION = re.compile(
+    r"^(?:(?:hey\s+)?forge[,\s]+)?" + _POLITE
+    + _ACTION_PREFACE
+    + r"(?:(?:find|search for)\s+and\s+)?(?:download(?:\s+and\s+install)?|install|reinstall)\s+(.+)$", re.I)
+_OPEN = re.compile(r"^(?:(?:hey\s+)?forge[,\s]+)?" + _POLITE + _ACTION_PREFACE + r"(?:open(?:\s+up)?|launch|start)\s+([^/\\:;\r\n]{1,64}?)(?:\s+please)?[.!?।]?$", re.I)
 _CLOSE = (
     _POLITE + r"(?:close|quit|exit)\s+(?:the\s+)?(.+?)(?:\s+please)?",
     r"(?:कृपया\s+)?(.+?)\s+(?:बन्द|बंद)\s+(?:गर|गर्नुहोस्|गर्नुस्|गर्नुस|करो|कीजिए|करें)",
@@ -89,12 +94,29 @@ def app_query(text: str) -> str | None:
     if not match:
         return local_app_query(text)
     name = re.sub(r"^(?:the|my)\s+", "", match.group(1).strip(), flags=re.I)
-    name = re.sub(r"\s+(?:for me|on my (?:computer|device)|please)$", "", name, flags=re.I)
+    name = re.sub(r"(?:(?:,\s*|\s+)(?:for me|on my (?:computer|device|pc|system|laptop)|please))+$", "", name, flags=re.I)
+    name = re.sub(r"\s*,\s*(?:i (?:don't|do not|can't) know how to (?:do it|open it)|please|thanks|thank you)$", "", name, flags=re.I)
     if re.search(r"\b(?:and|then|project|directory|terminal command)\b", name, re.I) or (
         re.search(r"\b(?:file|folder)\b", name, re.I) and name.casefold() not in {"file manager", "files", "file explorer", "folder manager"}
     ):
         return None
     return name if name.casefold() in {"browser", "web browser"} else canonical_app_name(name)
+
+
+def app_acquisition_request(text: str) -> str | None:
+    """Extract a single application from a direct install or download request."""
+    match = _APP_ACQUISITION.fullmatch(text.strip(" \t\r\n.!?"))
+    if match is None:
+        return None
+    name = re.sub(r"^(?:me\s+)?(?:the\s+)?", "", match[1].strip(), flags=re.I)
+    name = re.sub(r"\s+(?:or (?:find|suggest|recommend)(?: me)? (?:an? |some )?alternatives?)$", "", name, flags=re.I)
+    name = re.sub(r"(?:\s+(?:for me|please|on (?:my (?:computer|device|pc|laptop|system|machine)|linux|windows)|on this (?:computer|device|pc|laptop|system|machine)))+$", "", name, flags=re.I)
+    name = re.sub(r"\s+(?:app|application)$", "", name, flags=re.I).strip()
+    if not re.fullmatch(r"[\w .+'-]{1,64}", name) or name.startswith("-"):
+        return None
+    if re.search(r"\b(?:and|then|using|with|from|into|in|dependencies|requirements|packages|library|libraries|pip|npm|project|file|files|folder|script)\b", name, re.I):
+        return None
+    return name
 
 
 def browser_search_request(text: str) -> tuple[str, str, str] | None:
@@ -113,7 +135,7 @@ def browser_search_request(text: str) -> tuple[str, str, str] | None:
     if direct:
         return "browser", direct[2].strip(" ."), "google" if direct[1].casefold()=="google" else "duckduckgo"
     basic = re.fullmatch(r"^" + _POLITE + r"search for\s+(.+)", text, re.I)
-    if basic and not re.search(r"(?:in (?:my |the )?(?:file|folder|directory)|on my (?:computer|device))", basic[1], re.I):
+    if basic and not re.search(r"\b(?:in (?:my |the )?(?:file|folder|directory)|on my (?:computer|device))\b", basic[1], re.I):
         return "browser", basic[1].strip(" ."), "duckduckgo"
     return None
 
@@ -305,7 +327,7 @@ class Assistant:
 
     def suggest_spoken_app(self, text: str) -> str | None:
         """Offer an explicit correction for a recognized app with an unclear verb."""
-        if browser_search_request(text) is not None or explicit_file_request(text) is not None:
+        if browser_search_request(text) is not None or explicit_file_request(text) is not None or app_acquisition_request(text) is not None:
             return None
         request = app_query(text)
         if close_app_query(text) or _QUESTION.search(text) or compound_request(re.sub(r"^and\s+", "", text, flags=re.I)):
@@ -394,9 +416,9 @@ class Assistant:
             return str(result.data.get("content",""))[:4000] or "The file is empty."
         return f"I updated {path.name} as requested."
 
-    def _download_app(self, name: str) -> str:
+    def _download_app(self, name: str, *, authorized_search: bool = False) -> str:
         from forge.app_download import AppDownloader
-        return AppDownloader(self.service.config, self.consent, getattr(self, "choose_application", None)).find_and_download(name)
+        return AppDownloader(self.service.config, self.consent, getattr(self, "choose_application", None)).find_and_download(name, authorized_search=authorized_search)
 
     def _research(self, question: str, *, deep: bool = False, transparent: bool = False,
                   source_urls: list[str] | None = None, authorized_by_request: bool = False) -> str:
@@ -598,6 +620,12 @@ class Assistant:
         file_request = explicit_file_request(text)
         if file_request is not None:
             return self._edit_file(*file_request)
+        acquisition = app_acquisition_request(text)
+        if acquisition is not None:
+            _logger.info("assistant.app_acquisition app=%s", acquisition)
+            if any(app.matches(acquisition) for app in installed_apps()):
+                return f"{acquisition} is already installed. Ask me to open it if you'd like."
+            return self._download_app(acquisition, authorized_search=True)
         if _SETTINGS.search(text) and (re.search(r"\b(?:open|show|change|customi[sz]e|personali[sz]e|configure|make|want|like|adjust)\b", text, re.I) or lower in {"settings", "preferences"}):
             if self.open_settings is not None:
                 self.open_settings()
@@ -613,9 +641,6 @@ class Assistant:
             return "All right. Your applications are still available."
         if (name := close_app_query(text)) is not None:
             return self._close_app(name)
-        download = re.fullmatch(r"(?:please\s+)?download\s+([^/\\:;\r\n]{1,64})", text, re.I)
-        if download:
-            return self._download_app(download.group(1).strip())
         name = app_query(text)
         if name is not None:
             return self._open(name)
