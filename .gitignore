@@ -19,7 +19,7 @@
 /tests/
 **/test_*.py
 **/*_test.py
-
+!/testresult.md
 # Never include generated Python files, environments, caches, or local data.
 __pycache__/
 *.py[cod]
