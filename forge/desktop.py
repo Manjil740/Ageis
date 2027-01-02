@@ -475,6 +475,10 @@ class NativeDesktop:
                 x, y = anchor.center
                 bounds = next((region for region in regions if region[0] <= x < region[2] and region[1] <= y < region[3]
                                and region[2] > result_left + 120 and region[3] > y + 80), hint)
+                # A playing video or another animated window may make the
+                # changed region span the whole screen. Keep it inside the
+                # observed panel's expected launcher area.
+                bounds = (max(bounds[0], hint[0]), max(bounds[1], hint[1]), min(bounds[2], hint[2]), min(bounds[3], hint[3]))
                 self._bounds, self._cinnamon_result_left = bounds, result_left
                 self._result_bounds = (max(bounds[0], result_left - 8), max(bounds[1], anchor.bounds[1] - 20),
                                        bounds[2], max(y + 70, bounds[3] - 55))
@@ -505,10 +509,18 @@ class NativeDesktop:
     def _wait_for_launcher(self, before) -> list[TextBox]:
         """Wait for the compositor's popup and verify it before entering text."""
         last_error: ForgeError | None = None
-        for delay in (.65, .25, .35, .5):
+        for attempt, delay in enumerate((.65, .25, .35, .5)):
             time.sleep(delay)
             self._untouched()
             opened = self._capture()
+            if getattr(self, "_cinnamon", False) and attempt < 3 and before.shape == opened.shape:
+                # Do not run OCR repeatedly against an unchanged desktop while
+                # the compositor is still handling the shortcut.
+                import numpy as np
+                delta = np.max(np.abs(before[::4, ::4].astype(np.int16)-opened[::4, ::4]),axis=2)
+                if np.count_nonzero(delta > 18) < 400:
+                    last_error = ForgeError("The application launcher did not visibly open.")
+                    continue
             focus = self._focus()
             if os.name == "nt" and focus is None:
                 last_error = ForgeError("Could not verify the Windows Search foreground window.")
@@ -534,11 +546,18 @@ class NativeDesktop:
             if abs(current[0] - self._pointer[0]) + abs(current[1] - self._pointer[1]) > 12:
                 raise ForgeError("Desktop input stopped because the user moved the pointer")
 
-    @staticmethod
-    def _focus() -> str | None:
+    def _focus(self) -> str | None:
         if os.name == "nt":
             handle = _windows_user32().GetForegroundWindow()
             return str(handle) if handle else None
+        if isinstance(getattr(self, "input", None), X11Input):
+            from Xlib import error
+            try:
+                display = self.input.display
+                prop = display.screen().root.get_full_property(display.intern_atom("_NET_ACTIVE_WINDOW"), self.input.x.AnyPropertyType)
+                return hex(int(prop.value[0])) if prop is not None and len(prop.value) else None
+            except (OSError, AttributeError, error.XError):
+                return None
         if shutil.which("xprop"):
             try:
                 result = external_run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True, timeout=1)
@@ -690,6 +709,9 @@ class NativeDesktop:
         self._last_launch = (application.identifier, time.monotonic())
         _logger.info("desktop.launch.clicked app=%s score=%.2f", application.name, candidate.score)
         self._pointer = tuple(self.input.position())
+        return self._wait_for_app(application, previous)
+
+    def _wait_for_app(self, application: Application, previous: dict[int, WindowIdentity] | None) -> bool:
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             self._untouched()
@@ -705,6 +727,109 @@ class NativeDesktop:
             time.sleep(.25)
         _logger.warning("desktop.launch.unverified app=%s timeout_s=12", application.name)
         return False
+
+    def activate_existing(self, application: Application) -> bool:
+        """Bring an already open, identified X11 window into view without relaunching it."""
+        if not sys.platform.startswith("linux") or not isinstance(getattr(self, "input", None), X11Input):
+            return False
+        windows = self._window_snapshot()
+        if not windows:
+            return False
+        names = {normalize(value) for value in (*application.window_classes, application.identifier.removesuffix(".desktop").split(".")[-1])}
+        matches = [window for window in windows.values() if window.process and names.intersection(map(normalize, window.classes))]
+        if not matches:
+            return False
+        self._pointer = tuple(self.input.position())
+        focus = self._active_handle()
+        target = matches[0]
+        self._untouched()
+        if self._active_handle() != focus or (self._window_snapshot() or {}).get(target.handle) != target:
+            raise ForgeError("Desktop interaction stopped because the window changed")
+        from Xlib import X, error, protocol
+        display = self.input.display
+        try:
+            event = protocol.event.ClientMessage(window=target.handle, client_type=display.intern_atom("_NET_ACTIVE_WINDOW"),
+                                                  data=(32, [2, X.CurrentTime, focus or 0, 0, 0]))
+            display.screen().root.send_event(event, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+            display.sync()
+        except (OSError, error.XError):
+            return False
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            self._untouched()
+            if self._active_handle() == target.handle and self.is_active(application):
+                _logger.info("desktop.existing_window.activated app=%s", application.name)
+                return True
+            time.sleep(.1)
+        raise ForgeError(f"{application.name} is already open, but its window could not be brought forward.")
+
+    def launch_registered(self, application: Application) -> bool:
+        """Use Cinnamon's visible Run dialog for one exact registered desktop ID."""
+        if not self._cinnamon or not shutil.which("gtk-launch") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,125}\.desktop", application.identifier):
+            return False
+        self._untouched()
+        original = self._focus()
+        before = self._capture()
+        height, width = before.shape[:2]
+        region = (width // 5, height // 4, width * 4 // 5, height * 3 // 4)
+        self.input.hotkey("alt", "F2")
+        markers = []
+        for _ in range(4):
+            time.sleep(.35)
+            self._untouched()
+            screen = self._capture()
+            if screen.shape != before.shape:
+                raise ForgeError("Display layout changed during application launch")
+            import numpy as np
+            left, top, right, bottom = region
+            delta = np.max(np.abs(before[top:bottom:4,left:right:4].astype(np.int16) - screen[top:bottom:4,left:right:4]),axis=2)
+            if np.count_nonzero(delta > 18) < 150:
+                continue
+            markers = self._text(screen, region)
+            if any(normalize(box.text) == "run a command" and box.score >= .75 for box in markers):
+                break
+        else:
+            _logger.warning("desktop.registered_launch.dialog_unverified app=%s", application.name)
+            return False
+        self._launcher_focus = self._focus()
+        self._untouched()
+        self._verify_focus()
+        if original is None or self._launcher_focus is None:
+            return False
+        title = next(box for box in markers if normalize(box.text) == "run a command" and box.score >= .75)
+        command = "gtk-launch " + application.identifier.removesuffix(".desktop")
+        self.input.hotkey("ctrl", "a")
+        self.input.write(command, interval=.025)
+        time.sleep(.25)
+        self._untouched()
+        self._verify_focus()
+        visible = self._text(self._capture(), region)
+        entry = [box for box in visible if box.score >= .65 and 8 <= box.center[1] - title.center[1] <= 160
+                 and abs(box.center[0] - title.center[0]) <= 400]
+        # OCR can separate the executable and desktop ID into adjacent boxes.
+        # Confirm the complete typed row, not just one matching word.
+        verified = any(normalize(box.text) == normalize(command) and box.score >= .72 for box in entry)
+        if not verified:
+            for first in entry:
+                if normalize(first.text) != "gtk launch" or first.bounds is None:
+                    continue
+                verified = any(second.bounds is not None and 0 <= second.bounds[0]-first.bounds[2] <= 35
+                               and abs(second.center[1]-first.center[1]) <= 13
+                               and normalize(f"{first.text} {second.text}") == normalize(command) for second in entry)
+                if verified:
+                    break
+        if not verified:
+            _logger.info("desktop.registered_launch.echo_unverified app=%s matching_boxes=%s", application.name,
+                         [box.text[:80] for box in entry if "gtk" in normalize(box.text) or normalize(application.name) in normalize(box.text)])
+            self.input.press("esc")
+            raise ForgeError(f"I couldn't verify the typed launcher for {application.name}.")
+        previous = self._window_snapshot()
+        self._untouched()
+        self._verify_focus()
+        self.input.press("enter")
+        self._last_launch = (application.identifier, time.monotonic())
+        _logger.info("desktop.registered_launch.submitted app=%s", application.name)
+        return self._wait_for_app(application, previous)
 
     def is_active(self, application: Application) -> bool:
         return self._active_matches(application)
@@ -747,6 +872,89 @@ class NativeDesktop:
         self.input.press("enter")
         self._last_search = (*signature, time.monotonic())
         _logger.info("desktop.browser_search.submitted app=%s provider=%s query_chars=%s", application.name, provider, len(query))
+        return True
+
+    def _search_bar_bounds(self, screen, *, expanded: bool = False) -> tuple[int, int, int, int]:
+        height, width = screen.shape[:2]
+        left, top, right, bottom = 0, 0, width, height
+        if isinstance(getattr(self, "input", None), X11Input):
+            from Xlib import error
+            try:
+                display = self.input.display
+                window = display.create_resource_object("window", self._active_handle())
+                geometry = window.get_geometry()
+                position = display.screen().root.translate_coords(window, 0, 0)
+                left, top = max(0, position.x), max(0, position.y)
+                right, bottom = min(width, position.x + geometry.width), min(height, position.y + geometry.height)
+            except (OSError, AttributeError, TypeError, error.XError):
+                pass
+        w, h = right - left, bottom - top
+        if w < 100 or h < 100:
+            left, top, right, bottom = 0, 0, width, height
+            w, h = width, height
+        return (left + w // (8 if expanded else 4), top, right - w // (8 if expanded else 4),
+                min(bottom, top + (max(180,h // 4) if expanded else min(140,h))))
+
+    def search_application(self, application: Application, query: str) -> bool:
+        """Use a verified app's documented search control and leave its results visible."""
+        if not application.matches("Spotify"):
+            raise ForgeError(f"I don't have a verified in-app search control for {application.name} yet.")
+        if not self.is_active(application) or not query.strip() or len(query) > 250 or not query.isascii() or any(ord(c) < 32 for c in query):
+            raise ForgeError("I couldn't verify the app or search phrase.")
+        self._pointer = tuple(self.input.position())
+        self._launcher_focus = self._focus()
+        if self._launcher_focus is None:
+            raise ForgeError("I couldn't verify Spotify's foreground window.")
+        self._untouched()
+        self._verify_focus()
+        search = []
+        previous_query = getattr(self, "_last_application_query", None)
+        labels = {"search for anything", "what do you want to play", "search spotify", "search for a song artist or album"}
+        if previous_query is not None:
+            labels.add(normalize(previous_query))
+        # An app's foreground window can be created before its web-based UI is
+        # ready. Observe the actual search field first, then navigate if needed.
+        for attempt in range(5):
+            self._untouched()
+            self._verify_focus()
+            screen = self._capture()
+            bounds = self._search_bar_bounds(screen, expanded=attempt >= 3)
+            boxes = self._text(screen, bounds)
+            if any(box.score >= .75 and normalize(box.text) == normalize(query) for box in boxes):
+                self._last_application_query = query
+                _logger.info("desktop.application_search.already_visible app=%s query_chars=%s", application.name, len(query))
+                return True
+            search = [box for box in boxes if box.score >= .72 and normalize(box.text) in labels]
+            if search:
+                break
+            if attempt in {1,3}:
+                self.input.hotkey("ctrl", "l")
+            time.sleep(.65)
+        if not search:
+            raise ForgeError("Spotify opened, but I couldn't verify its search box.")
+        if len(search) != 1:
+            raise ForgeError("Spotify displayed more than one possible search box.")
+        self._untouched()
+        self._verify_focus()
+        self.input.moveTo(*search[0].center, duration=self.motion, tween=self.input.easeInOutQuad)
+        self._pointer = search[0].center
+        self._untouched()
+        self._verify_focus()
+        self.input.click()
+        self.input.hotkey("ctrl", "a")
+        self.input.write(query, interval=.025)
+        time.sleep(.6)
+        self._untouched()
+        self._verify_focus()
+        x, y = search[0].center
+        verification = (max(bounds[0], x - 260), max(bounds[1], y - 40), min(bounds[2], x + 260), min(bounds[3], y + 40))
+        visible = self._text(self._capture(), verification)
+        if not any(normalize(query) in normalize(box.text) and box.score >= .65 for box in visible):
+            visible = self._text(self._capture(), bounds)
+        if not any(normalize(query) in normalize(box.text) and box.score >= .65 for box in visible):
+            raise ForgeError("I typed the search but couldn't verify it appeared in Spotify.")
+        self._last_application_query = query
+        _logger.info("desktop.application_search.verified app=%s query_chars=%s", application.name, len(query))
         return True
 
 
@@ -856,8 +1064,7 @@ class NativeDesktop:
                 return True
             return False
 
-    @staticmethod
-    def _active_matches(app: Application) -> bool:
+    def _active_matches(self, app: Application) -> bool:
         labels = []
         if os.name == "nt":
             import ctypes
@@ -888,6 +1095,15 @@ class NativeDesktop:
                         labels.append(Path(image.value).stem)
                 finally:
                     kernel32.CloseHandle(handle)
+        elif isinstance(getattr(self, "input", None), X11Input):
+            try:
+                from Xlib import error
+                ident = self._active_handle()
+                if ident is not None:
+                    window = self.input.display.create_resource_object("window", ident)
+                    labels.extend(window.get_wm_class() or ())
+            except (OSError, error.XError):
+                return False
         elif shutil.which("xprop"):
             try:
                 active = external_run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True, timeout=1).stdout
@@ -948,6 +1164,24 @@ def open_browser_search(name: str, query: str, config: Config, *, backend: Nativ
     return f"I opened the search results in {target.name}."
 
 
+def open_application_search(application: Application, query: str, config: Config, *, backend: NativeDesktop,
+                            apps: list[Application]) -> str:
+    if not config.desktop_control:
+        raise ForgeError("Desktop interaction is disabled in settings.")
+    if not application.matches("Spotify"):
+        return f"I can open {application.name}, but its in-app search control is not supported yet."
+    try:
+        with FileLock(config.controls_dir / "desktop-input.lock", timeout=0):
+            if not backend.is_active(application):
+                outcome = _open_visible(application.name, config, backend=backend, apps=apps, choose_alternative=None)
+                if not backend.is_active(application):
+                    return outcome
+            backend.search_application(application, query)
+    except LockTimeoutError as exc:
+        raise ForgeError("Another Forge session is already controlling the desktop.") from exc
+    return f"I searched {application.name} for {query}."
+
+
 def _open_visible(name: str, config: Config, *, backend: DesktopBackend | None,
                   apps: list[Application] | None, choose_alternative, language: str = "en") -> str:
     if not config.desktop_control:
@@ -970,11 +1204,22 @@ def _open_visible(name: str, config: Config, *, backend: DesktopBackend | None,
         if backend.is_active(target):
             _logger.info("desktop.launch.already_active app=%s", target.name)
             return f"{target.name} is already open and active."
+        if backend.activate_existing(target):
+            return f"I brought {target.name} forward."
         if backend.recently_selected(target):
             _logger.info("desktop.launch.duplicate_prevented app=%s", target.name)
             return f"I already selected {target.name}. Give its window time to appear before retrying."
     query = target.name if target is not None and (generic or normalize(name) not in normalize(target.name)) else name
-    results = backend.search(query)
+    try:
+        results = backend.search(query)
+    except ForgeError as exc:
+        # Only recover when the launcher was not observed. Never continue after
+        # pointer movement, screen-layout changes, or an unsafe focus change.
+        if target is not None and isinstance(backend, NativeDesktop) and ("visible application launcher" in str(exc) or "launcher did not visibly open" in str(exc)):
+            _logger.info("desktop.launch.fallback app=%s", target.name)
+            if backend.launch_registered(target):
+                return f"Opened {target.name} through the registered desktop launcher."
+        raise
     if target is None:
         backend.dismiss()
         choices = [app for app in apps if app.browser] if browser_request(name) else []
@@ -1002,6 +1247,8 @@ def _open_visible(name: str, config: Config, *, backend: DesktopBackend | None,
                 if SequenceMatcher(None, normalize(box.text), normalize(target.name)).ratio() >= .65][:5]
         _logger.info("desktop.launch.near_labels app=%s labels=%s", target.name, near)
         backend.dismiss()
+        if isinstance(backend, NativeDesktop) and backend.launch_registered(target):
+            return f"Opened {target.name} through the registered desktop launcher."
         raise ForgeError(f"I found {target.name} in the app inventory, but could not verify a unique visible launcher result.")
     if not backend.choose(matches[0], target):
         raise ForgeError(f"I selected {target.name}, but could not verify its window appeared.")

@@ -10,10 +10,12 @@ import re
 import logging
 import threading
 import time
+from uuid import uuid4
 
-from forge.assistant import Assistant, app_acquisition_request, app_query, browser_search_request, explicit_file_request, greeting, sleep_request
+from forge.assistant import Assistant, app_acquisition_request, app_query, application_search_request, browser_search_request, explicit_file_request, greeting, sleep_request
 from forge.config import Config, load_config
 from forge.desktop import Application, installed_apps
+from forge.diagnostics import record_conversation, sensitive_conversation_text
 from forge.errors import ForgeError
 from forge.events import EventBus
 from forge.planner.control import ControlCommand
@@ -76,6 +78,18 @@ class BackgroundAssistant:
         self._signature = self._settings_signature()
         self._next_poll = 0.0
         self._changed = False
+        self._trace_turn: str | None = None
+        self._trace_private = False
+
+    def _trace(self, event: str, **fields: object) -> None:
+        record_conversation(self._config.logs_dir, event, self._trace_turn, private=self._trace_private, **fields)
+
+    def _begin_trace(self, channel: str, text: str | None = None, *, private: bool = False) -> None:
+        if self._trace_turn is None:
+            self._trace_turn = uuid4().hex
+        self._trace_private = self._trace_private or private or bool(text and sensitive_conversation_text(text))
+        if text is not None:
+            self._trace("user.transcript", channel=channel, text=text)
 
     @property
     def config(self) -> Config:
@@ -151,8 +165,14 @@ class BackgroundAssistant:
 
     def _speak(self, voice: LocalVoice, response: str) -> None:
         if self.stop.is_set() or self.authorization_pending or not self.requests.empty() or not voice.models.language_ready("en", self._config.voice_tts_engine):
+            self._trace("speech.skipped", reason="Shutdown, pending authorization, queued request or unavailable voice assets")
             return
         message = re.sub(r"https?://\S+", "", response).strip()
+        # Keep the full verified action result in the notification and trace,
+        # and speak a brief confirmation so the microphone becomes ready sooner.
+        message = re.sub(r"^Opened (.+?) through the (?:registered )?desktop launcher\.$", r"Opened \1.", message)
+        if message == "Of course. I've opened your settings so you can make changes.":
+            message = "I've opened your settings."
         if not message:
             return
         self.speech_interrupt.clear()
@@ -161,6 +181,7 @@ class BackgroundAssistant:
         _logger.info("speech.started characters=%s",len(message))
         try:
             spoken = message[:800]
+            self._trace("forge.speech", text=spoken, voice=self._config.voice_name)
             voice.speak(spoken, cancel=lambda: self.stop.is_set() or self.speech_interrupt.is_set() or not self.requests.empty())
             self._last_spoken = normalize_speech(spoken)
             self._last_spoken_at = time.monotonic()
@@ -169,6 +190,8 @@ class BackgroundAssistant:
         finally:
             self.speech_active.clear()
             _logger.info("speech.finished elapsed_ms=%.0f", (time.monotonic()-started)*1000)
+            self._trace("speech.finished", elapsed_ms=round((time.monotonic()-started)*1000),
+                        interrupted=self.stop.is_set() or self.speech_interrupt.is_set() or not self.requests.empty())
 
     def _approval(self, voice: LocalVoice, request: ConsentRequest) -> bool:
         def cancelled() -> bool:
@@ -177,8 +200,11 @@ class BackgroundAssistant:
         if cancelled():
             return False
         _logger.info("approval.requested tool=%s risk=%s",request.tool,request.risk.value)
+        self._trace("approval.requested", tool=request.tool, risk=request.risk.value, prompt=request.preview)
         if not self._spoken_request or self.muted.is_set() or not voice.models.language_ready("en", self._config.voice_tts_engine):
-            return ask(request, theme=self._config.interface_theme, cancel=cancelled)
+            approved = ask(request, theme=self._config.interface_theme, cancel=cancelled)
+            self._trace("approval.result", tool=request.tool, approved=approved, channel="dialog")
+            return approved
 
         # The native card remains available while the voice reply is captured.
         finished = threading.Event()
@@ -222,6 +248,8 @@ class BackgroundAssistant:
                     del audio
                     if not stop_capture():
                         decision = approval_reply(reply)
+                        self._trace("approval.transcript", tool=request.tool,
+                                    text=reply if request.tool != "privilege_request" or decision is not None else "[redacted privileged reply]", decision=decision)
                         if decision is not None:
                             approved = decision
                             voice_decided.set()
@@ -232,7 +260,10 @@ class BackgroundAssistant:
                         voice_decided.set()
                         break
             finished.wait(3)
-            return (approved if voice_decided.is_set() else result[0]) and not cancelled()
+            final_decision = (approved if voice_decided.is_set() else result[0]) and not cancelled()
+            self._trace("approval.result", tool=request.tool, approved=final_decision,
+                        channel="speech" if voice_decided.is_set() else "dialog")
+            return final_decision
         finally:
             voice.hotwords = original_hints
             voice_decided.set()
@@ -245,6 +276,7 @@ class BackgroundAssistant:
 
         def progress(event):
             _logger.info("project.event name=%s plan=%s step=%s",event.name,plan.id,event.payload.get("step_id",""))
+            self._trace("project.event", name=event.name, plan=plan.id, step=event.payload.get("step_id", ""))
             if event.name == "step.started":
                 title = titles.get(event.payload.get("step_id"), "Working on project…")
                 self.publish(VoiceUpdate(VoiceState.THINKING, title))
@@ -288,6 +320,7 @@ class BackgroundAssistant:
 
     def _route_request(self, service: PlanService, assistant: Assistant, request: str) -> str:
         if not assistant.authorization_pending and request.casefold().strip(" .!?") in {"resume last project", "resume project", "continue last project"}:
+            self._trace("route.decision", route="resume_project", reason="Explicit request to resume a saved project")
             plan = next((item for item in service.store.list_plans()
                          if item.status in {PlanStatus.PAUSED, PlanStatus.RUNNING, PlanStatus.READY, PlanStatus.FAILED}), None)
             if plan is None:
@@ -295,10 +328,13 @@ class BackgroundAssistant:
             return self._run_project(service, assistant, plan, resume=True)
         app = app_query(request)
         search = browser_search_request(request)
+        in_app = application_search_request(request)
         file_action = explicit_file_request(request)
         acquisition = app_acquisition_request(request)
         if search:
             _logger.info("request.route browser_search browser=%s query_chars=%s",search[0],len(search[1]))
+        elif in_app:
+            _logger.info("request.route application_search app=%s query_chars=%s",in_app[0],len(in_app[1]))
         elif file_action:
             _logger.info("request.route file_action=%s",file_action[0])
         elif acquisition:
@@ -307,7 +343,10 @@ class BackgroundAssistant:
             _logger.info("request.route app=%s",app)
         else:
             _logger.info("request.route conversation_or_project text_chars=%s",len(request))
-        response = assistant.route(request)
+        try:
+            response = assistant.route(request)
+        finally:
+            self._trace("route.decision", **getattr(assistant, "last_decision", {"route": "assistant", "reason": "Request routed to assistant"}))
         if response is not None:
             return response
         plan = service.create(request)
@@ -334,6 +373,10 @@ class BackgroundAssistant:
         self._backend_thread.start()
 
     def run(self) -> None:
+        self._trace("session.started", wake_enabled=self._config.voice_wake_word,
+                    conversation_model=self._config.model_chat or self._config.model_fast,
+                    planning_model=self._config.model_plan, voice=self._config.voice_name,
+                    recognition_model=self._config.voice_stt_model)
         assistant: Assistant | None = None
         previous: Assistant | None = None
         cached_voice: LocalVoice | None = None
@@ -355,6 +398,8 @@ class BackgroundAssistant:
                 if previous is not None and previous.service.config.data_dir == self._config.data_dir:
                     assistant.conversation = previous.conversation
                     assistant.last_question = previous.last_question
+                    assistant.last_application = previous.last_application
+                    assistant.last_action_failure = previous.last_action_failure
                     assistant.last_research = previous.last_research
                     assistant.transparent_research = previous.transparent_research
                     if self._config.desktop_control and previous.desktop is not None:
@@ -393,6 +438,7 @@ class BackgroundAssistant:
                     self.authorization_pending = assistant.authorization_pending
                     assistant.close(cleanup=False)
                     assistant = None
+        record_conversation(self._config.logs_dir, "session.stopped")
         self.publish(VoiceUpdate(VoiceState.IDLE, "Forge stopped"))
 
     def _serve(self, service: PlanService, assistant: Assistant, voice: LocalVoice) -> None:
@@ -403,10 +449,14 @@ class BackgroundAssistant:
             self._greeted = True
             if self._config.startup_greeting:
                 message = greeting(self._config, startup=True)
+                self._begin_trace("startup")
+                self._trace("forge.reply", text=message, reason="Personalized time-of-day sign-in greeting")
                 self.notify("Forge", message)
                 self._speak(voice, message)
                 self.publish(VoiceUpdate(VoiceState.IDLE))
         while not self.stop.is_set() and not self._configuration_changed():
+            self._trace_turn = None
+            self._trace_private = False
             spoken = False
             manual = False
             try:
@@ -440,6 +490,9 @@ class BackgroundAssistant:
                             if activation is None:
                                 continue
                             _logger.info("wake.detected inline=%s wait_ms=%.0f",bool(activation),(time.monotonic()-wake_started)*1000)
+                            self._begin_trace("wake", private=assistant.authorization_pending)
+                            self._trace("wake.detected", phrase=self._config.voice_wake_phrase, inline=bool(activation),
+                                        elapsed_ms=round((time.monotonic()-wake_started)*1000))
                             active = True
                             request = activation or None
                             spoken = True
@@ -448,8 +501,10 @@ class BackgroundAssistant:
                         continue
             prior_state = ""
             if request is None:
+                self._begin_trace("microphone", private=assistant.authorization_pending)
                 blocked = self._microphone_state(assistant, voice, manual=manual or active)
                 if blocked:
+                    self._trace("microphone.blocked", reason=blocked)
                     self.notify("Microphone", blocked)
                     continue
                 try:
@@ -460,6 +515,7 @@ class BackgroundAssistant:
                     audio = voice.record(self._cancel_listening)
                     _logger.info("microphone.capture detected=%s elapsed_ms=%.0f",audio is not None,(time.monotonic()-capture_started)*1000)
                     if audio is None:
+                        self._trace("recognition.empty", reason="No completed speech capture or capture cancelled")
                         active = False
                         self.publish(VoiceUpdate(VoiceState.IDLE))
                         continue
@@ -469,14 +525,21 @@ class BackgroundAssistant:
                     voice.hotwords = None
                     asr_started = time.monotonic()
                     request = voice.transcribe(audio)
+                    self._begin_trace("voice", request, private=assistant.authorization_pending)
+                    self._trace("recognition.result", engine=voice.last_recognition.get("engine"),
+                                issue=voice.last_recognition.get("issue"), retried=voice.last_recognition.get("retried", False),
+                                capture_ms=round((asr_started-capture_started)*1000), elapsed_ms=round((time.monotonic()-asr_started)*1000),
+                                segments=voice.last_recognition.get("segments", []))
                     _logger.info("recognition.finished text_chars=%s issue=%s elapsed_ms=%.0f",len(request or ""),voice.last_recognition.get("issue","none"),(time.monotonic()-asr_started)*1000)
                     primary_app = app_query(request) if request else None
-                    if primary_app and original_hints and not any(app.matches(primary_app) for app in assistant.apps):
+                    if primary_app and normalize_speech(primary_app) not in {"it", "that", "that app", "the app"} and original_hints and not any(app.matches(primary_app) for app in assistant.apps):
                         first = request
                         first_recognition = dict(voice.last_recognition)
                         voice.hotwords = original_hints
                         voice._capture_confirmed = True
                         alternative = voice.transcribe(audio)
+                        self._trace_private = self._trace_private or sensitive_conversation_text(alternative)
+                        self._trace("recognition.alternative", text=alternative, reason="Initial application name did not match installed apps")
                         query = app_query(alternative)
                         if query and any(app.matches(query) for app in assistant.apps):
                             voice.last_recognition.setdefault("alternatives", []).append(alternative)
@@ -489,10 +552,13 @@ class BackgroundAssistant:
                 except ForgeError as exc:
                     self._voice_error(exc)
                     continue
+            else:
+                self._begin_trace("wake_inline" if spoken else "typed", request, private=assistant.authorization_pending)
             if spoken:
                 if self._cancel_listening():
                     continue
                 if not request:
+                    self._trace("request.discarded", reason="No clear speech recognized", issue=voice.last_recognition.get("issue"))
                     if voice.last_recognition.get("issue") == "clipping":
                         self.notify("Microphone", MICROPHONE_OVERLOAD)
                     elif manual:
@@ -502,6 +568,7 @@ class BackgroundAssistant:
                     continue
                 normalized = normalize_speech(request)
                 if len(normalized.split()) >= 3 and time.monotonic() - self._last_spoken_at < 8 and f" {normalized} " in f" {self._last_spoken} ":
+                    self._trace("request.discarded", reason="Detected recent speaker playback fragment")
                     # A recently played response can still reach the physical microphone.
                     # Discard exact multi-word playback fragments before any dispatch.
                     self.publish(VoiceUpdate(VoiceState.IDLE))
@@ -509,7 +576,8 @@ class BackgroundAssistant:
                 inline = wake_command(request, self._config.voice_wake_phrase)
                 if inline is not None:
                     request = inline or "Hello"
-                if app_query(request):
+                requested_app = app_query(request)
+                if requested_app and normalize_speech(requested_app) not in {"it", "that", "that app", "the app"} and not any(app.matches(requested_app) for app in assistant.apps):
                     assistant._apps = installed_apps()
                     voice.hotwords = assistant.vocabulary or None
                 candidate = assistant.suggest_spoken_app(request)
@@ -523,11 +591,15 @@ class BackgroundAssistant:
                 if candidate and candidate.casefold() != request.casefold():
                     # An uncertain app name is the exception to hands-free dispatch.
                     question = f"Did you mean {candidate}?"
+                    self._trace("correction.proposed", original=request, suggested=candidate, reason="Uncertain installed application match")
                     self.publish(VoiceUpdate(VoiceState.REVIEWING, question))
                     self._speak(voice, question + " Say yes or no.")
                     deadline = time.monotonic() + 10
                     audio = voice.record(lambda: self._cancel_listening() or time.monotonic() >= deadline)
-                    if audio is None or approval_reply(voice.transcribe(audio)) is not True:
+                    reply = voice.transcribe(audio) if audio is not None else ""
+                    decision = approval_reply(reply)
+                    self._trace("correction.reply", text=reply, approved=decision is True)
+                    if decision is not True:
                         active = False
                         self.publish(VoiceUpdate(VoiceState.IDLE))
                         continue
@@ -536,17 +608,20 @@ class BackgroundAssistant:
                     continue
             if self.stop.is_set():
                 break
+            request_started = time.monotonic()
             try:
                 voice.release_recognition()
+                self._trace("request.dispatched", text=request, channel="voice" if spoken else "typed")
                 self.publish(VoiceUpdate(VoiceState.THINKING, request))
                 self._spoken_request = spoken
-                request_started = time.monotonic()
                 lower = request.casefold().strip(" .!?")
                 if lower in {"mute microphone", "mute yourself", "mute", "stop listening"}:
+                    self._trace("route.decision", route="mute", reason="Explicit microphone mute request")
                     self.set_muted(True)
                     response = "Microphone muted. Open Forge from the application menu to unmute."
                     active = False
                 elif lower in {"show forge", "open forge", "show controls", "open control panel"} and self.show_panel:
+                    self._trace("route.decision", route="control_panel", reason="Explicit request to show Forge controls")
                     self.show_panel()
                     response = "Here are your controls."
                 else:
@@ -559,11 +634,13 @@ class BackgroundAssistant:
                     active = True
                 self.authorization_pending = assistant.authorization_pending
                 _logger.info("request.finished elapsed_ms=%.0f response_chars=%s",(time.monotonic()-request_started)*1000,len(response))
+                self._trace("forge.reply", text=response, elapsed_ms=round((time.monotonic()-request_started)*1000))
                 self.notify("Forge", response)
                 self._speak(voice, response)
                 self.publish(VoiceUpdate(VoiceState.IDLE))
             except ForgeError as exc:
                 _logger.warning("request.failed error=%s", exc)
+                self._trace("forge.error", text=str(exc), error_type=type(exc).__name__, elapsed_ms=round((time.monotonic()-request_started)*1000))
                 self.notify("Forge", str(exc))
                 self.publish(VoiceUpdate(VoiceState.ERROR, str(exc)))
                 try:
@@ -575,6 +652,7 @@ class BackgroundAssistant:
 
     def _voice_error(self, exc: ForgeError) -> None:
         _logger.warning("microphone.error %s",exc)
+        self._trace("microphone.error", text=str(exc), error_type=type(exc).__name__)
         self.publish(VoiceUpdate(VoiceState.ERROR, str(exc)))
         self.notify("Microphone unavailable", str(exc))
         if "overflowed" in str(exc).casefold():

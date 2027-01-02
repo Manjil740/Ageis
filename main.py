@@ -119,6 +119,8 @@ def build_parser() -> argparse.ArgumentParser:
     assistant.add_argument("--language", choices=(*LANGUAGES, "auto"))
     _execution_flags(assistant)
     commands.add_parser("background", help="Run the console-free desktop assistant with wake listening and hidden controls")
+    conversation_log = commands.add_parser("conversation-log", help="Control the persistent local conversation debugging log")
+    conversation_log.add_argument("action", choices=("on", "off", "status"))
     return parser
 
 
@@ -174,6 +176,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                              voice_models=args.voice_models, wake_models=args.wake_models,
                              piper_models=args.piper_models, voice_languages=args.voice_language, base_dir=managed_root)
         config = load_config(base_dir=managed_root) if managed_root is not None else load_config()
+        if args.command == "conversation-log":
+            from forge.diagnostics import CONVERSATION_LOG, conversation_logging_enabled, set_conversation_logging
+            path = config.logs_dir / CONVERSATION_LOG
+            if args.action != "status":
+                path = set_conversation_logging(config.logs_dir, args.action == "on")
+            print(f"Conversation logging: {'enabled' if conversation_logging_enabled(config.logs_dir) else 'disabled'}\nLog: {path}")
+            return 0
         if getattr(args, "parallel", None) is not None:
             config = replace(config, parallel_workers=args.parallel)
         if getattr(args, "tts_engine", None) is not None:

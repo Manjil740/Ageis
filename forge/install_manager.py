@@ -23,7 +23,7 @@ import zipfile
 from urllib.request import Request, build_opener, ProxyHandler
 
 from forge.config import Config, initialize_data, load_config
-from forge.runtime import external_popen, WINDOWS_RUNTIME_DIR
+from forge.runtime import external_popen, external_run, WINDOWS_RUNTIME_DIR
 from forge.windows_runtime import prepare_windows_runtime, remove_windows_runtime, runtime_executable
 from forge.errors import ConfigError, ForgeError, LockTimeoutError
 from forge.settings import merge_values, save_configuration, _atomic_text
@@ -308,6 +308,20 @@ def _start_local_ollama(config: Config, progress: Progress, cancel: threading.Ev
             return False
     if cancel.is_set() or ready():
         return
+    # A Linux system service can still be starting at sign-in. Starting a
+    # second user-owned server immediately can bind the port first and expose
+    # an empty model catalog instead of the existing system cache.
+    if sys.platform.startswith("linux") and shutil.which("systemctl"):
+        try:
+            state = external_run(["systemctl", "show", "ollama.service", "--property=ActiveState", "--value"],
+                                 capture_output=True, text=True, timeout=1, check=False)
+            if state.returncode == 0 and state.stdout.strip() in {"activating", "active", "reloading"}:
+                progress("Waiting for the existing system Ollama service")
+                for _ in range(24):
+                    if cancel.wait(.25) or ready():
+                        return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     binary = ollama_executable()
     if binary is None:
         raise ConfigError("Install Ollama using the official installer and retry.")

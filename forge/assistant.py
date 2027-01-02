@@ -17,7 +17,7 @@ import threading
 from typing import Callable
 
 from forge import __version__
-from forge.desktop import Application, NativeDesktop, browser_request, installed_apps, normalize, open_visible, open_browser_search
+from forge.desktop import Application, NativeDesktop, browser_request, installed_apps, normalize, open_visible, open_browser_search, open_application_search
 from forge.errors import ForgeError, LLMConnectionError, LLMHTTPError, LLMError
 from forge.i18n import tr
 from forge.languages import LANGUAGES, aliases_for_app, canonical_app_name, compound_request, conversation_code, local_app_query, clean_text, spoken_command
@@ -59,6 +59,13 @@ _PROJECT = re.compile(r"^(?:(?:please|can you|could you|would you|will you|i wan
 _SETTINGS = re.compile(r"\b(?:customi[sz]e|personali[sz]e|configure|settings|preferences|change (?:your|how you|the way you)|(?:make|want) (?:some )?changes to you)\b", re.I)
 _SLEEP = {"bye", "goodbye", "good bye", "see you", "see you later", "go to sleep", "go back to sleep", "stand by", "standby", "that's all", "thats all", "talk later"}
 
+def conversational_command(text: str) -> str:
+    """Discard a brief conversational lead-in only before an explicit command."""
+    stripped = re.sub(r"^(?:(?:okay|ok|alright|right|great|nice|if great|now|thanks)[,!.]\s*|(?:now|okay|ok|alright)\s+(?=(?:can|could|would|will|you|open|launch|start|close|search|find|download|install)\b))+", "", text.strip(), flags=re.I)
+    stripped = re.sub(r"^you\s+(?=(?:open|launch|start|close|search|download|install)\b)", "", stripped, flags=re.I)
+    repeated = re.fullmatch(r"(?:open|launch|start)\s+(?:it|that app)(?:\s+for me)?\s*,\s*((?:open|launch|start)\s+.+)", stripped, re.I)
+    return repeated[1] if repeated else stripped
+
 def sleep_request(text: str) -> bool:
     return re.sub(r"(?:^forge[, ]+|[, ]+forge$)", "", text.casefold().strip(" .!?")) in _SLEEP
 
@@ -90,12 +97,15 @@ def arithmetic_answer(text: str) -> str | None:
 
 
 def app_query(text: str) -> str | None:
+    text = conversational_command(text)
     match = _OPEN.fullmatch(text.strip())
     if not match:
         return local_app_query(text)
     name = re.sub(r"^(?:the|my)\s+", "", match.group(1).strip(), flags=re.I)
     name = re.sub(r"(?:(?:,\s*|\s+)(?:for me|on my (?:computer|device|pc|system|laptop)|please))+$", "", name, flags=re.I)
     name = re.sub(r"\s*,\s*(?:i (?:don't|do not|can't) know how to (?:do it|open it)|please|thanks|thank you)$", "", name, flags=re.I)
+    if normalize(name) in {"your settings", "forge settings"}:
+        return None
     if re.search(r"\b(?:and|then|project|directory|terminal command)\b", name, re.I) or (
         re.search(r"\b(?:file|folder)\b", name, re.I) and name.casefold() not in {"file manager", "files", "file explorer", "folder manager"}
     ):
@@ -105,7 +115,7 @@ def app_query(text: str) -> str | None:
 
 def app_acquisition_request(text: str) -> str | None:
     """Extract a single application from a direct install or download request."""
-    match = _APP_ACQUISITION.fullmatch(text.strip(" \t\r\n.!?"))
+    match = _APP_ACQUISITION.fullmatch(conversational_command(text).strip(" \t\r\n.!?"))
     if match is None:
         return None
     name = re.sub(r"^(?:me\s+)?(?:the\s+)?", "", match[1].strip(), flags=re.I)
@@ -121,24 +131,38 @@ def app_acquisition_request(text: str) -> str | None:
 
 def browser_search_request(text: str) -> tuple[str, str, str] | None:
     """Recognize an explicitly requested visible browser search, not inferred research."""
-    text = text.strip()
+    text = conversational_command(text)
     compound = re.fullmatch(r"^" + _POLITE + r"(?:open(?: up)?|launch|start)\s+(?:the |my )?(.+?)\s+(?:and|then|to)\s+(?:search(?: for)?|look up|google)\s+(.+)", text, re.I)
     named = re.fullmatch(r"^" + _POLITE + r"search(?: for)?\s+(.+)\s+(?:in|on|using)\s+(?:the |my )?(.+)", text, re.I)
     if compound or named:
         name, query = (compound[1], compound[2]) if compound else (named[2], named[1])
         name = canonical_app_name(name.strip(" .!?"))
         if browser_request(name) or normalize(name).endswith("browser"):
-            return name, query.strip(" ."), "duckduckgo"
+            provider = "google" if compound and re.search(r"\b(?:and|then|to)\s+google\b", text, re.I) else "duckduckgo"
+            return name, query.strip(" ."), provider
         if normalize(name) == "google":
             return "browser", query.strip(" ."), "google"
     direct = re.fullmatch(r"^" + _POLITE + r"(google|search (?:the web|the internet|online|in (?:the )?browser))(?: for)?\s+(.+)", text, re.I)
     if direct:
         return "browser", direct[2].strip(" ."), "google" if direct[1].casefold()=="google" else "duckduckgo"
     basic = re.fullmatch(r"^" + _POLITE + r"search for\s+(.+)", text, re.I)
-    if basic and not re.search(r"\b(?:in (?:my |the )?(?:file|folder|directory)|on my (?:computer|device))\b", basic[1], re.I):
+    if basic and named is None and not re.search(r"\b(?:in (?:my |the )?(?:file|folder|directory)|on my (?:computer|device))\b", basic[1], re.I):
         return "browser", basic[1].strip(" ."), "duckduckgo"
     return None
 
+
+def application_search_request(text: str) -> tuple[str, str] | None:
+    """Recognize a named in-app query independently of a browser or model."""
+    text = conversational_command(text)
+    match = re.fullmatch(r"^" + _POLITE + r"(?:search(?: for)?|look up|find)\s+(.+?)\s+(?:in|on|using)\s+(?:the |my )?([^/\\:;\r\n]{1,64})", text, re.I)
+    compound = re.fullmatch(r"^" + _POLITE + r"(?:open(?: up)?|launch|start)\s+(?:the |my )?(.+?)\s+(?:and|then|to)\s+(?:search(?: for)?|look up|find)\s+(.+)", text, re.I)
+    if not (match or compound):
+        return None
+    name, query = (compound[1], compound[2]) if compound else (match[2], match[1])
+    name = canonical_app_name(name.strip(" .!?"))
+    if browser_request(name) or re.search(r"\b(?:file|folder|directory|computer|device|project)\b", name, re.I):
+        return None
+    return name, query.strip(" .!?")
 
 def explicit_file_request(text: str) -> tuple[str, str, dict] | None:
     """Handle exact, user-selected text file edits without creating a separate project."""
@@ -163,7 +187,7 @@ def explicit_file_request(text: str) -> tuple[str, str, dict] | None:
 
 
 def close_app_query(text: str) -> str | None:
-    text = text.strip(" \t\r\n.!?।！？。")
+    text = conversational_command(text).strip(" \t\r\n.!?।！？。")
     if compound_request(text):
         return None
     for pattern in _CLOSE:
@@ -198,7 +222,22 @@ class Assistant:
         self.choose_application = choose_application
         self.open_settings = open_settings
         self.conversation: list[dict[str, str]] = []
+        self.last_decision: dict = {}
+        self.last_application: str | None = None
+        self.last_action_failure: str | None = None
         self.runtime_muted: Callable[[], bool] | None = None
+
+    def _decision(self, route: str, reason: str, **details: object) -> None:
+        self.last_decision = {"route": route, "reason": reason, **details}
+
+    def _application_action(self, name: str, action: Callable[[], str]) -> str:
+        self.last_application = name
+        self.last_action_failure = None
+        try:
+            return action()
+        except ForgeError as exc:
+            self.last_action_failure = str(exc)
+            raise
 
     def set_language(self, detected: str | None = None, text: str = "") -> str:
         config = self.service.config
@@ -327,7 +366,7 @@ class Assistant:
 
     def suggest_spoken_app(self, text: str) -> str | None:
         """Offer an explicit correction for a recognized app with an unclear verb."""
-        if browser_search_request(text) is not None or explicit_file_request(text) is not None or app_acquisition_request(text) is not None:
+        if browser_search_request(text) is not None or application_search_request(text) is not None or explicit_file_request(text) is not None or app_acquisition_request(text) is not None:
             return None
         request = app_query(text)
         if close_app_query(text) or _QUESTION.search(text) or compound_request(re.sub(r"^and\s+", "", text, flags=re.I)):
@@ -399,6 +438,19 @@ class Assistant:
         return open_browser_search(name, query, self.service.config, backend=self.desktop, apps=self.apps,
                                    choose_alternative=self._alternative, provider=provider)
 
+    def _search_application(self, name: str, query: str) -> str:
+        if not self.service.config.desktop_control:
+            return "Desktop control is disabled in Settings."
+        self._apps = installed_apps()
+        targets = [app for app in self.apps if app.matches(name)]
+        if len(targets) != 1:
+            return f"I couldn't find one installed application named {name}."
+        if targets[0].browser:
+            return self._search_browser(targets[0].name, query, "duckduckgo")
+        if self.desktop is None:
+            self.desktop = NativeDesktop(self.service.config)
+        return open_application_search(targets[0], query, self.service.config, backend=self.desktop, apps=self.apps)
+
     def _edit_file(self, operation: str, raw_path: str, arguments: dict) -> str:
         # The named file is the whole authorized scope. Reuse the tool shield
         # and exact replacement checks instead of letting a planner infer other files.
@@ -422,6 +474,8 @@ class Assistant:
 
     def _research(self, question: str, *, deep: bool = False, transparent: bool = False,
                   source_urls: list[str] | None = None, authorized_by_request: bool = False) -> str:
+        self._decision("research", "Explicit research request" if authorized_by_request else "Relevant information required external verification",
+                       deep=deep, transparent=transparent or getattr(self, "transparent_research", False), authorized=authorized_by_request)
         self.last_question = question
         self.researcher.language = self.language
         previous = self.researcher.consent
@@ -431,6 +485,7 @@ class Assistant:
             self.researcher.consent = lambda request: True if request.tool in {"research_search", "research_sources"} else previous(request)
         try:
             self.last_research = self.researcher.research(question, deep=deep, transparent=transparent or getattr(self, "transparent_research", False), source_urls=source_urls)
+            self.last_decision["sources_reviewed"] = len(getattr(self.last_research, "sources", ()))
             return self.last_research.answer
         finally:
             self.researcher.consent = previous
@@ -512,6 +567,7 @@ class Assistant:
                     statements = [claim["statement"] for claim in claims if isinstance(claim, dict) and isinstance(claim.get("statement"), str)]
                     links = list(dict.fromkeys(source["url"] for source in sources if isinstance(source, dict) and isinstance(source.get("url"), str)))
                     if statements and len(links) >= 2:
+                        self._decision("verified_memory", "Exact question matched previously corroborated evidence", sources=len(links))
                         return tr(self.language, "Verified source evidence") + "\n" + "\n".join(statements + links)
         except ForgeError:
             pass
@@ -524,6 +580,9 @@ class Assistant:
         config = self.service.config
         if config.model_chat and isinstance(provider, (OllamaProvider, OpenAICompatibleProvider)):
             provider = replace(provider, model=config.model_chat)
+        self._decision("conversation_model", "No direct action or stored answer matched; selected conversation provider",
+                       provider=config.llm_provider, model=getattr(provider, "model", config.model_chat or config.model_fast),
+                       recent_turns=len(self.conversation), memory_matches=len(context))
         if isinstance(provider, OllamaProvider):
             compact = any(marker in provider.model.casefold() for marker in (":0.5b", ":1b", ":1.5b"))
             if compact and self.language != "en" and _FACTUAL.search(question):
@@ -548,7 +607,17 @@ class Assistant:
                 recent = "\n".join(f"{key}: {value[:400]}" for turn in self.conversation[-4:] for key,value in turn.items())
                 context_text = f"Relevant facts: {json.dumps(context, ensure_ascii=False)[:700]}\n" if context else ""
                 history = f"Recent conversation:\n{recent}\n" if recent else ""
-                raw = provider.complete(system, f"{context_text}{history}User: {question}", max_tokens=72).strip()
+                prompt = f"{context_text}{history}User: {question}"
+                try:
+                    raw = provider.complete(system, prompt, max_tokens=72).strip()
+                except LLMHTTPError as exc:
+                    if exc.status_code != 404 or not isinstance(provider, OllamaProvider) or provider.model == config.model_fast:
+                        raise
+                    fallback = replace(provider, model=config.model_fast)
+                    self.last_decision.update({"configured_model": provider.model, "model": fallback.model,
+                                               "reason": "Configured conversation model unavailable; using configured fast model"})
+                    raw = fallback.complete(system.replace(f"Your chat model is {provider.model}", f"Your chat model is {fallback.model}"),
+                                            prompt, max_tokens=72).strip()
                 response = {"answer": raw, "needs_research": not raw or raw.upper().strip(" .!?") == "NEED_RESEARCH"}
             else:
                 response = parse_json(provider.complete(
@@ -568,18 +637,22 @@ class Assistant:
                 answer = response["answer"].strip()
                 if re.search(r"\b(?:rough|bad|hard|difficult) day\b|\b(?:feel|feeling) (?:sad|tired|stressed)\b", question, re.I) and re.search(r"\b(?:can't|cannot|can not) (?:assist|help)\b", answer, re.I):
                     answer = "That sounds like a tough day. Would you like to talk about what happened or take a moment to unwind?"
+                    self.last_decision["response_adjustment"] = "Supportive conversation fallback"
                 self.conversation.extend([{"user": question[:1200]}, {"forge": answer[:1200]}])
                 self.conversation = self.conversation[-12:]
                 return answer
         except LLMConnectionError:
+            self.last_decision["outcome"] = "model_connection_unavailable"
             return "The configured AI model is unavailable or still starting. Check the model connection in Settings and retry."
         except LLMHTTPError as exc:
             if exc.status_code == 404:
+                self.last_decision["outcome"] = "model_not_found"
                 return "The selected AI model could not be found. Prepare it in Settings and retry."
         except (LLMError, ValueError):
             pass
         if _QUESTION.search(question) and not re.match(r"^(?:how (?:are|do) you|can we|would you|do you (?:like|think|feel)|can you (?:suggest|recommend|help|tell me a joke)|what do you think)\b", question, re.I):
             return self._research(question)
+        self.last_decision["outcome"] = "clarification_requested"
         return "Could you tell me a little more about what you mean?"
 
     def _updates(self, text: str) -> str:
@@ -599,13 +672,24 @@ class Assistant:
     def route(self, text: str) -> str | None:
         """Return a direct response, or None to dispatch a full project goal."""
         text = text.strip()
+        previous_route = getattr(self, "last_decision", {}).get("route")
+        self._decision("direct_response", "Matched a built-in conversational response")
         lower = re.sub(r"(?:^forge[, ]+|[, ]+forge$)", "", text.casefold().strip(" .?!"))
         self.set_language(text=text)
         if self.authorization_pending:
+            self._decision("authorization_handoff", "Administrator authentication belongs to the user")
             if self.finish_authorization(text):
                 return tr(self.language, "Desktop and voice interaction resumed.")
             return tr(self.language, "Forge is paused while you control authentication. Close the trusted prompt, then type 'authorization complete' or 'cancel authorization'.")
+        if lower in {"enable conversation logging", "disable conversation logging", "conversation logging status"}:
+            from forge.diagnostics import conversation_logging_enabled, set_conversation_logging
+            logs_dir = self.service.config.logs_dir
+            self._decision("conversation_logging", "Explicit user request to control local debugging capture")
+            if lower != "conversation logging status":
+                set_conversation_logging(logs_dir, lower == "enable conversation logging")
+            return f"Conversation debugging is {'enabled' if conversation_logging_enabled(logs_dir) else 'disabled'}."
         if sleep_request(text):
+            self._decision("standby", "User requested goodbye or standby")
             name = self.service.config.user_name
             return f"See you later{', ' + name if name else ''}. Just call me whenever you need me."
         if lower in {"hey", "hi", "hello", "hey there", "hi there", "hello there", "good morning", "good afternoon", "good evening"}:
@@ -614,52 +698,85 @@ class Assistant:
             return "I'm doing well, thanks for asking! How's your day going?"
         if lower in {"thanks", "thank you", "thanks forge", "thank you forge"}:
             return "You're welcome!"
+        if lower in {"why", "why not", "why did that fail", "why couldn't you do that", "why can't you do that"} and previous_route in {"open_app", "close_app", "browser_search", "application_search", "action_explanation"} and getattr(self, "last_action_failure", None):
+            self._decision("action_explanation", "Follow-up refers to the last recorded application failure")
+            reason = self.last_action_failure
+            if "user moved the pointer" in reason:
+                return "I detected your mouse moving, so I stopped to leave the controls in your hands."
+            if "unique visible launcher result" in reason or "unique launch result" in reason:
+                return "I couldn't verify a unique launch result, so I stopped before opening the wrong application."
+            if "visible application launcher" in reason:
+                return "The system menu didn't become visible, so I stopped before typing into another window."
+            return reason
+        if re.fullmatch(r"(?:nah[,. ]+|no[,. ]+)?(?:now\s+)?(?:i'll|i will)\s+(?:just\s+)?(?:open|launch|start|do)\s+(?:it|that|it myself|that myself)", lower, re.I):
+            return "All right. Let me know if you need me."
         search_request = browser_search_request(text)
         if search_request is not None:
-            return self._search_browser(*search_request)
+            self._decision("browser_search", "Explicit browser search request", browser=search_request[0], provider=search_request[2])
+            return self._application_action(search_request[0], lambda: self._search_browser(*search_request))
+        in_app = application_search_request(text)
+        if in_app is not None:
+            self._decision("application_search", "Explicit search within a named application", application=in_app[0])
+            return self._application_action(in_app[0], lambda: self._search_application(*in_app))
         file_request = explicit_file_request(text)
         if file_request is not None:
+            self._decision("file_action", "Explicit named-file operation", operation=file_request[0])
             return self._edit_file(*file_request)
         acquisition = app_acquisition_request(text)
         if acquisition is not None:
+            self._decision("app_acquisition", "Explicit installation or download request; search catalog before downloading", application=acquisition)
             _logger.info("assistant.app_acquisition app=%s", acquisition)
             if any(app.matches(acquisition) for app in installed_apps()):
                 return f"{acquisition} is already installed. Ask me to open it if you'd like."
             return self._download_app(acquisition, authorized_search=True)
         if _SETTINGS.search(text) and (re.search(r"\b(?:open|show|change|customi[sz]e|personali[sz]e|configure|make|want|like|adjust)\b", text, re.I) or lower in {"settings", "preferences"}):
+            self._decision("settings", "User requested assistant personalization")
             if self.open_settings is not None:
                 self.open_settings()
                 return "Of course. I've opened your settings so you can make changes."
             return "Open Forge Settings to personalize my voice, behavior and preferences."
         if (self_answer := self._self_answer(text)) is not None:
+            self._decision("self_description", "Question matched Forge's actual configuration or capabilities")
             return self_answer
         if self.language == "en" and (answer := arithmetic_answer(text)) is not None:
+            self._decision("arithmetic", "Exact arithmetic expression evaluated locally")
             return answer
         if clean_text(text) in {"close work apps", "close the work apps", "close apps you opened", "close forge opened windows", "काम सकियो बन्द गर"}:
+            self._decision("close_work_apps", "Explicitly requested closing Forge-owned work windows")
             return self.close_work_apps()
         if clean_text(text) in {"done", "all done", "i'm done", "im done", "finished", "work done", "finish work"}:
             return "All right. Your applications are still available."
         if (name := close_app_query(text)) is not None:
-            return self._close_app(name)
+            self._decision("close_app", "Explicit application close request", application=name)
+            return self._application_action(name, lambda: self._close_app(name))
         name = app_query(text)
         if name is not None:
-            return self._open(name)
+            if normalize(name) in {"it", "that", "that app", "the app"}:
+                name = getattr(self, "last_application", None)
+                if not name:
+                    return "Which app should I open?"
+            self._decision("open_app", "Explicit application launch request; verify installed application and launcher", application=name)
+            return self._application_action(name, lambda: self._open(name))
         if clean_text(text) in {"नमस्कार", "नमस्ते", "hello", "hi", "hey", "你好", "您好", "hola", "bonjour", "salut", "ciao", "namaste", "namaskar"}:
             return LANGUAGES[self.language].sample
         if lower in {"check updates", "check for updates", "app updates", "flatpak updates", "update flatpak", "अपडेट जाँच", "अपडेट जाँच्नुहोस्", "अपडेट हेर्नुहोस्", "अपडेट चेक करो", "检查更新", "buscar actualizaciones", "vérifier les mises à jour", "controlla aggiornamenti"} or (
             lower.startswith("update ") and any(app.matches(lower[7:]) for app in self.apps)
         ):
+            self._decision("app_updates", "User requested application update check")
             return self._updates(text)
         localized_update = re.fullmatch(r"(.+?)\s+(?:अपडेट गर|अपडेट गर्नुहोस्|अपडेट करो)", text, re.I) or re.fullmatch(r"(?:更新|actualiza|mets à jour|aggiorna)\s*(.+)", text, re.I)
         if localized_update and any(app.matches(canonical_app_name(localized_update[1])) for app in self.apps):
+            self._decision("app_updates", "User requested application update check")
             return self._updates("update " + canonical_app_name(localized_update[1]))
         if lower in {"transparent mode", "transparency mode", "transparancy mode", "show sources", "show research", "पारदर्शी मोड", "स्रोत देखाउनुहोस्", "स्रोत देखाऊ", "स्रोत दिखाओ", "透明模式", "mostrar fuentes", "afficher les sources", "mostra fonti"}:
+            self._decision("research_display", "User requested transparent research mode")
             self.transparent_research = True
             if self.last_research is None:
                 return "Transparent research is enabled. Tell me what you want me to research."
             self.researcher.reveal(self.last_research)
             return self.last_research.answer
         if lower in {"disable transparent mode", "disable transparency mode", "background research mode"}:
+            self._decision("research_display", "User requested background research mode")
             self.transparent_research = False
             return "Background research is enabled."
         if lower in {"research deeper", "do more research", "research in more detail", "deep research", "थप अनुसन्धान गर", "विस्तृत अनुसन्धान गर्नुहोस्", "अझ खोज", "और शोध करो", "深入研究", "investiga más", "approfondir la recherche", "approfondisci"}:
@@ -680,5 +797,6 @@ class Assistant:
         if local_prefix:
             return self._research(local_prefix.group(1).strip(), transparent=transparent, authorized_by_request=True)
         if _PROJECT.match(text) and not re.search(r"\b(?:a joke|me laugh|me feel|a suggestion|a recommendation|me a story|a poem|a story)\b", text, re.I):
+            self._decision("project", "Explicit project creation or change verb matched")
             return None
         return self._question(text)
